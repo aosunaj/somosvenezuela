@@ -13,7 +13,8 @@ import { DbError } from "../errors.js";
 // chat_id por el canal.
 
 // Espeja los CHECK del esquema: notifications.tipo / prioridad / estado.
-const tipoNotificacionSchema = z.enum(["match", "alerta", "info"]);
+// "mensaje_entregado" added in Spec 06 Slice 2 (delivery of alive messages on confirm).
+const tipoNotificacionSchema = z.enum(["match", "alerta", "info", "mensaje_entregado"]);
 const prioridadNotificacionSchema = z.enum(["normal", "alta"]);
 const estadoNotificacionSchema = z.enum(["pendiente", "enviada", "fallida"]);
 

@@ -181,6 +181,24 @@ describe("notificationRepo: ciclo create -> listPending -> markSent", () => {
       repo.create({ tipo: "spam" }),
     ).rejects.toThrow();
   });
+
+  it('create acepta tipo "mensaje_entregado" (Spec 06 Slice 2)', async () => {
+    const store: NotificationRow[] = [];
+    const capture = emptyCapture();
+    const repo = createNotificationRepo(makeFakeClient(store, capture));
+
+    // RED until tipoNotificacionSchema includes "mensaje_entregado".
+    const created = await repo.create({
+      contact_id: SYNTH_CONTACT_ID,
+      channel_id: SYNTH_CHANNEL_ID,
+      tipo: "mensaje_entregado",
+      prioridad: "alta",
+      payload: { mensaje: "Mensaje de Ana Lopez: estoy bien, refugio norte" },
+    });
+
+    expect(created.tipo).toBe("mensaje_entregado");
+    expect(created.estado).toBe("pendiente");
+  });
 });
 
 describe("notificationRepo.listPending: filtro por plataforma (FIX W1)", () => {
