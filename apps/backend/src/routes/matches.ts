@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { publicPersonSchema } from "core";
-import type { MatchRepo, NotificationRepo } from "db";
+import type { AliveMessagesRepo, MatchRepo, NotificationRepo } from "db";
 import { timingSafeEqualString } from "../security.js";
 import { apiError } from "../errors.js";
 import { idParamsSchema } from "../schemas.js";
@@ -27,6 +27,11 @@ export interface MatchesDeps {
   matchRepo: MatchRepo;
   /** Cola de notificaciones: se usa al confirmar para avisar al buscador. */
   notificationRepo: NotificationRepo;
+  /**
+   * Mensajes "estoy vivo" (Spec 06 Slice 2): al confirmar un match, se entregan
+   * los mensajes pendientes de la persona al buscador.
+   */
+  aliveMessagesRepo: AliveMessagesRepo;
   /** Secreto de servicio; si esta vacio/indefinido, estos endpoints responden 401. */
   serviceToken: string | undefined;
 }
@@ -182,6 +187,41 @@ export function registerMatchRoutes(
           ...(ctx?.personId != null ? { person_id: ctx.personId } : {}),
         },
       });
+
+      // Spec 06 Slice 2: deliver pending "estoy vivo" messages to the buscador.
+      //
+      // GUARDRAIL #4 (la IA sugiere, los humanos confirman): delivery only here,
+      // triggered by a human confirm. Never automatic.
+      //
+      // GUARDRAIL #1 (privacidad): payload carries ONLY the author's self-authored
+      // content + internal ids. Never the buscador's phone or contact_id.
+      //
+      // Best-effort: one failure MUST NOT abort others or the confirm response.
+      // Order: create notification FIRST, then markDelivered — a failed create
+      // leaves the message pending for the next confirm attempt (no silent loss).
+      if (ctx?.personId != null) {
+        const pending = await deps.aliveMessagesRepo.getPendingByPersonId(ctx.personId).catch(() => []);
+        for (const msg of pending) {
+          try {
+            const zonaTxt = msg.zona ? ` (zona: ${msg.zona})` : "";
+            await deps.notificationRepo.create({
+              contact_id: buscadorContactId,
+              channel_id: ctx?.channelId ?? null,
+              tipo: "mensaje_entregado",
+              prioridad: "alta",
+              payload: {
+                mensaje: `Mensaje de ${msg.autorNombre}${zonaTxt}: ${msg.contenido}`,
+                match_id: id,
+                person_id: ctx.personId,
+                alive_message_id: msg.id,
+              },
+            });
+            await deps.aliveMessagesRepo.markDelivered(msg.id);
+          } catch {
+            // Best-effort: leave this message pending for a future confirm, keep going.
+          }
+        }
+      }
 
       return reply.code(200).send({ ok: true });
     },
