@@ -8,6 +8,10 @@ import {
 
 // Tests del sweep de re-entrega de mensajes "estoy vivo" (issue #16 WU2). Fakes de
 // repos PROPIOS (no toca BD). Datos SINTETICOS (guardrail #5).
+//
+// El sweep va DRIVEN POR MATCHES CONFIRMADOS: escanea solo personas con match confirmado
+// (getPersonIdsWithConfirmedMatches) y, de ellas, sus mensajes pendientes
+// (getPendingByPersonId). Asi los pendientes sin match confirmado no saturan el barrido.
 
 const SEARCH_ID = "d0000000-0000-4000-8000-000000000001";
 const PERSON_A = "a0000000-0000-4000-8000-000000000001";
@@ -19,7 +23,7 @@ const MATCH_2 = "b0000000-0000-4000-8000-000000000002";
 const MSG_A = "f1000000-0000-4000-8000-000000000001";
 const MSG_B = "f1000000-0000-4000-8000-000000000002";
 
-function makeMsg(id: string, personId: string | null = PERSON_A): AliveMessage {
+function makeMsg(id: string, personId: string): AliveMessage {
   return {
     id,
     autorNombre: "Ana Lopez",
@@ -70,17 +74,25 @@ function spyLogger() {
 interface Captured {
   created: NotificationCreate[];
   marked: string[];
+  pendingCalls: string[];
   confirmedCalls: string[];
   ctxCalls: string[];
 }
 
 function build(opts: {
-  pending: AliveMessage[];
-  confirmed?: (personId: string) => string[];
+  personIds: string[];
+  pendingByPerson?: (personId: string) => AliveMessage[];
+  confirmedByPerson?: (personId: string) => string[];
   confirmContext?: (matchId: string) => MatchConfirmContext | null;
   create?: (input: NotificationCreate, cap: Captured) => Notification;
 }): { deps: SweepAliveDeps; cap: Captured } {
-  const cap: Captured = { created: [], marked: [], confirmedCalls: [], ctxCalls: [] };
+  const cap: Captured = {
+    created: [],
+    marked: [],
+    pendingCalls: [],
+    confirmedCalls: [],
+    ctxCalls: [],
+  };
   const deps: SweepAliveDeps = {
     notificationRepo: {
       async create(input) {
@@ -90,17 +102,21 @@ function build(opts: {
       },
     },
     aliveMessagesRepo: {
-      async listUndelivered() {
-        return opts.pending;
+      async getPendingByPersonId(personId) {
+        cap.pendingCalls.push(personId);
+        return (opts.pendingByPerson ?? (() => []))(personId);
       },
       async markDelivered(id) {
         cap.marked.push(id);
       },
     },
     matchRepo: {
+      async getPersonIdsWithConfirmedMatches() {
+        return opts.personIds;
+      },
       async getConfirmedMatchIdsForPerson(personId) {
         cap.confirmedCalls.push(personId);
-        return (opts.confirmed ?? (() => []))(personId);
+        return (opts.confirmedByPerson ?? (() => []))(personId);
       },
       async getConfirmContext(matchId) {
         cap.ctxCalls.push(matchId);
@@ -112,10 +128,11 @@ function build(opts: {
 }
 
 describe("sweepUndeliveredAliveMessages", () => {
-  it("re-entrega un mensaje pendiente al buscador de su match confirmado y lo marca", async () => {
+  it("re-entrega el pendiente de una persona con match confirmado y lo marca", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A)],
-      confirmed: () => [MATCH_1],
+      personIds: [PERSON_A],
+      pendingByPerson: () => [makeMsg(MSG_A, PERSON_A)],
+      confirmedByPerson: () => [MATCH_1],
     });
     const log = spyLogger();
 
@@ -131,8 +148,9 @@ describe("sweepUndeliveredAliveMessages", () => {
 
   it("con 2 matches confirmados entrega UNA sola vez (para tras el primer exito)", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A)],
-      confirmed: () => [MATCH_1, MATCH_2],
+      personIds: [PERSON_A],
+      pendingByPerson: () => [makeMsg(MSG_A, PERSON_A)],
+      confirmedByPerson: () => [MATCH_1, MATCH_2],
     });
 
     const res = await sweepUndeliveredAliveMessages(deps, spyLogger());
@@ -144,23 +162,27 @@ describe("sweepUndeliveredAliveMessages", () => {
     expect(cap.ctxCalls).toEqual([MATCH_1]);
   });
 
-  it("sin matches confirmados: no entrega, no marca, queda pendiente", async () => {
+  it("persona con match confirmado pero SIN mensajes pendientes: no entrega, no consulta matches", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A)],
-      confirmed: () => [],
+      personIds: [PERSON_A],
+      pendingByPerson: () => [],
+      confirmedByPerson: () => [MATCH_1],
     });
 
     const res = await sweepUndeliveredAliveMessages(deps, spyLogger());
 
-    expect(res).toEqual({ scanned: 1, delivered: 0 });
+    expect(res).toEqual({ scanned: 0, delivered: 0 });
     expect(cap.created).toHaveLength(0);
     expect(cap.marked).toHaveLength(0);
+    // Corta antes de resolver matches si no hay pendientes.
+    expect(cap.confirmedCalls).toHaveLength(0);
   });
 
   it("busqueda anonima (sin buscadorContactId): salta, no entrega ni marca", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A)],
-      confirmed: () => [MATCH_1],
+      personIds: [PERSON_A],
+      pendingByPerson: () => [makeMsg(MSG_A, PERSON_A)],
+      confirmedByPerson: () => [MATCH_1],
       confirmContext: (id) => makeCtx(id, { buscadorContactId: null }),
     });
 
@@ -174,11 +196,11 @@ describe("sweepUndeliveredAliveMessages", () => {
   it("fallo transitorio en el 1er match: reintenta con el 2do y entrega", async () => {
     let createCalls = 0;
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A)],
-      confirmed: () => [MATCH_1, MATCH_2],
+      personIds: [PERSON_A],
+      pendingByPerson: () => [makeMsg(MSG_A, PERSON_A)],
+      confirmedByPerson: () => [MATCH_1, MATCH_2],
       create: (input, cap) => {
         createCalls++;
-        // El primer intento de entrega (match 1) falla; el segundo (match 2) pasa.
         if (createCalls === 1) throw new Error("transient DB error (synthetic)");
         cap.created.push(input);
         return fakeNotif(input);
@@ -191,32 +213,33 @@ describe("sweepUndeliveredAliveMessages", () => {
     expect(res).toEqual({ scanned: 1, delivered: 1 });
     expect(cap.marked).toEqual([MSG_A]);
     expect(cap.ctxCalls).toEqual([MATCH_1, MATCH_2]);
-    // Un fallo transitorio se registra (el del match 1).
     expect(log.errors.some((e) => e.msg.includes("failed to deliver"))).toBe(true);
   });
 
-  it("best-effort: si getConfirmedMatchIdsForPerson lanza para un mensaje, sigue con el resto", async () => {
+  it("best-effort: si getPendingByPersonId lanza para una persona, sigue con la siguiente", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A, PERSON_A), makeMsg(MSG_B, PERSON_B)],
-      confirmed: (personId) => {
+      personIds: [PERSON_A, PERSON_B],
+      pendingByPerson: (personId) => {
         if (personId === PERSON_A) throw new Error("BD error (synthetic)");
-        return [MATCH_2];
+        return [makeMsg(MSG_B, PERSON_B)];
       },
+      confirmedByPerson: () => [MATCH_2],
     });
     const log = spyLogger();
 
     const res = await sweepUndeliveredAliveMessages(deps, log);
 
-    // El mensaje A falla al resolver matches; el B se entrega igual.
-    expect(res).toEqual({ scanned: 2, delivered: 1 });
+    // La persona A falla al cargar pendientes; la B se entrega igual.
+    expect(res).toEqual({ scanned: 1, delivered: 1 });
     expect(cap.marked).toEqual([MSG_B]);
-    expect(log.errors.some((e) => e.msg.includes("failed to load confirmed matches"))).toBe(true);
+    expect(log.errors.some((e) => e.msg.includes("failed to load pending messages"))).toBe(true);
   });
 
   it("idempotencia: unique_violation (23505) al crear se trata como duplicado y marca", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A)],
-      confirmed: () => [MATCH_1],
+      personIds: [PERSON_A],
+      pendingByPerson: () => [makeMsg(MSG_A, PERSON_A)],
+      confirmedByPerson: () => [MATCH_1],
       create: () => {
         throw Object.assign(new Error("duplicate key value (synthetic)"), {
           code: "23505",
@@ -233,17 +256,17 @@ describe("sweepUndeliveredAliveMessages", () => {
     expect(log.errors).toHaveLength(0);
   });
 
-  it("salta mensajes con person_id null (no hay a quien entregar)", async () => {
+  it("sin personas con match confirmado: no escanea nada", async () => {
     const { deps, cap } = build({
-      pending: [makeMsg(MSG_A, null)],
-      confirmed: () => [MATCH_1],
+      personIds: [],
+      pendingByPerson: () => [makeMsg(MSG_A, PERSON_A)],
     });
 
     const res = await sweepUndeliveredAliveMessages(deps, spyLogger());
 
-    expect(res).toEqual({ scanned: 1, delivered: 0 });
-    // Ni siquiera intenta resolver matches para un mensaje sin persona.
-    expect(cap.confirmedCalls).toHaveLength(0);
+    expect(res).toEqual({ scanned: 0, delivered: 0 });
+    // Ni siquiera pregunta por pendientes si no hay personas con match confirmado.
+    expect(cap.pendingCalls).toHaveLength(0);
     expect(cap.marked).toHaveLength(0);
   });
 });

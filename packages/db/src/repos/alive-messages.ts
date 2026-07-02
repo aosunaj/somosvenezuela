@@ -37,12 +37,6 @@ export interface AliveMessagesRepo {
    * Se usa al confirmar un match: se entregan todos los mensajes pendientes.
    */
   getPendingByPersonId(personId: string): Promise<AliveMessage[]>;
-  /**
-   * LECTURA. Lista mensajes NO entregados (entregado=false) con person_id resoluble,
-   * de TODA la tabla, para el sweep de re-entrega (issue #16 WU2). Ordenados por
-   * antigüedad (FIFO). `limit` acota el trabajo por ciclo de barrido.
-   */
-  listUndelivered(limit?: number): Promise<AliveMessage[]>;
   /** ESCRITURA. Marca el mensaje como entregado (entregado=true). */
   markDelivered(id: string): Promise<void>;
   // NOTE: deleteByAuthor is intentionally absent from Slice 1.
@@ -108,24 +102,6 @@ export function createAliveMessagesRepo(client: DbClient): AliveMessagesRepo {
       if (error)
         throw new DbError(
           `No se pudieron obtener mensajes pendientes: ${error.message}`,
-          error.code,
-        );
-      return (data ?? []).map(rowToAliveMessage);
-    },
-
-    async listUndelivered(limit = 100): Promise<AliveMessage[]> {
-      const { data, error } = await client
-        .from("alive_messages")
-        .select("*")
-        .eq("entregado", false)
-        .not("person_id", "is", null)
-        .order("created_at", { ascending: true })
-        .limit(limit)
-        .returns<AliveMessageRow[]>();
-
-      if (error)
-        throw new DbError(
-          `No se pudieron obtener mensajes no entregados: ${error.message}`,
           error.code,
         );
       return (data ?? []).map(rowToAliveMessage);

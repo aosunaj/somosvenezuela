@@ -91,13 +91,16 @@ describe("Sweep wiring — setInterval pattern", () => {
         },
       },
       aliveMessagesRepo: {
-        async listUndelivered() {
-          callCount++;
+        async getPendingByPersonId(_personId: string) {
           return [];
         },
         async markDelivered(_id: string) {},
       },
       matchRepo: {
+        async getPersonIdsWithConfirmedMatches() {
+          callCount++;
+          return [];
+        },
         async getConfirmedMatchIdsForPerson(_personId: string) {
           return [];
         },
@@ -136,13 +139,16 @@ describe("Sweep wiring — setInterval pattern", () => {
         },
       },
       aliveMessagesRepo: {
-        async listUndelivered() {
-          callCount++;
-          throw new Error("BD error simulado");
+        async getPendingByPersonId(_personId: string) {
+          return [];
         },
         async markDelivered(_id: string) {},
       },
       matchRepo: {
+        async getPersonIdsWithConfirmedMatches() {
+          callCount++;
+          throw new Error("BD error simulado");
+        },
         async getConfirmedMatchIdsForPerson(_personId: string) {
           return [];
         },
