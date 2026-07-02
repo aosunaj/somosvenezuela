@@ -24,3 +24,8 @@ tmp/
 
 # Metadata de WSL/Windows
 *:Zone.Identifier
+
+# Config de editores/herramientas (local, no versionar)
+# OJO: .obsidian/ (raíz) SÍ se versiona a propósito (hubs de navegación del proyecto).
+.windsurf/
+docs/.obsidian/

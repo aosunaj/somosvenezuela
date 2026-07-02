@@ -31,11 +31,16 @@ export interface NotificationsDeps {
 
 // Notificacion proyectada para el bot: SOLO id + direccion de transporte
 // (plataforma, chat_id) + tipo/prioridad/payload. SIN contact_id ni telefono.
+// CRITICAL: this schema is used as the Fastify response serializer for
+// GET /notifications/pending. If a new `tipo` value is added but not listed here,
+// the serializer will strip/fail the whole pending list when a notification of
+// that type appears — bots stop receiving ALL notifications. Keep in sync with
+// tipoNotificacionSchema in packages/db/src/repos/notification.ts.
 const notificationViewSchema = z.object({
   id: z.uuid(),
   plataforma: plataformaCanalSchema,
   chat_id: z.string(),
-  tipo: z.enum(["match", "alerta", "info"]),
+  tipo: z.enum(["match", "alerta", "info", "mensaje_entregado"]),
   prioridad: z.enum(["normal", "alta"]),
   payload: z.unknown(),
 });

@@ -87,7 +87,7 @@ function makeFakeMatchRepo(
       return null;
     },
     async setEstadoRevision() {
-      /* no-op */
+      return true;
     },
     async getConfirmContext() {
       return null;

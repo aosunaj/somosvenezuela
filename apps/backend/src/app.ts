@@ -128,9 +128,11 @@ export async function buildApp(
     serviceToken: deps.serviceToken,
   });
   // Revision humana de coincidencias (la IA sugiere, los humanos confirman).
+  // Spec 06 Slice 2: at confirm time, pending alive messages are delivered to the buscador.
   registerMatchRoutes(app, {
     matchRepo: deps.matchRepo,
     notificationRepo: deps.notificationRepo,
+    aliveMessagesRepo: deps.aliveMessagesRepo,
     serviceToken: deps.serviceToken,
   });
   // Reencuentro con consentimiento bilateral (Capa 2: reunir familias). El contacto
