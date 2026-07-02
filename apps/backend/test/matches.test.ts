@@ -702,4 +702,65 @@ describe("POST /matches/:id/confirm — Slice 2 entrega de mensajes estoy-vivo",
     expect(calls.notifications).toHaveLength(2);
     expect(calls.markedDelivered).toEqual([MSG_A_ID]);
   });
+
+  // ── Issue #16: idempotencia a nivel de mensaje (unique_violation) ──────────
+  //
+  // Dos matches distintos hacia la misma persona confirmados casi a la vez,
+  // resueltos al MISMO buscador: ambos flujos leen el mensaje pendiente y ambos
+  // intentan encolar la MISMA notificación. El índice único parcial (migración
+  // 0012) hace que el 2do INSERT choque con unique_violation (23505). El backend
+  // lo trata como "ya encolado": NO es un fallo, marca el mensaje igual y el
+  // confirm responde ok. Así el mismo aviso no llega dos veces al buscador.
+
+  it("idempotencia #16: unique_violation (23505) al crear la notif -> duplicado tratado como ok, mensaje marcado, confirm ok", async () => {
+    pendingMessages = [makeSynthMessage(MSG_A_ID, "Ana Lopez", "estoy bien")];
+
+    // NotificationRepo fake: el aviso 'match' pasa; el 'mensaje_entregado' lanza un
+    // unique_violation de Postgres (code 23505), simulando la carrera concurrente.
+    const dupNotifRepo: NotificationRepo = {
+      async create(input) {
+        if (input.tipo === "mensaje_entregado") {
+          throw Object.assign(new Error("duplicate key value (synthetic)"), {
+            code: "23505",
+          });
+        }
+        calls.notifications.push(input);
+        return {
+          id: "notif-match",
+          contact_id: input.contact_id ?? null,
+          channel_id: input.channel_id ?? null,
+          tipo: input.tipo,
+          prioridad: input.prioridad ?? "normal",
+          payload: input.payload ?? null,
+          estado: "pendiente" as const,
+          created_at: "2026-01-01T00:00:00.000Z",
+        };
+      },
+      async listPending() {
+        return [];
+      },
+      async markSent() {
+        /* no-op */
+      },
+      async markFailed() {
+        /* no-op */
+      },
+    };
+
+    buildWith(SERVICE_TOKEN, contextWithBuscador(), dupNotifRepo);
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/confirm`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+
+    // El confirm sigue siendo ok: el duplicado no aborta nada ni propaga la excepción.
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true });
+    // Idempotencia: un duplicado (otro flujo ya lo encoló) marca el mensaje igual,
+    // para que el sweep no lo reintente para siempre.
+    expect(calls.markedDelivered).toContain(MSG_A_ID);
+  });
 });
