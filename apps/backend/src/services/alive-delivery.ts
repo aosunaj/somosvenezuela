@@ -1,4 +1,9 @@
-import type { AliveMessagesRepo, NotificationRepo } from "db";
+import type {
+  AliveMessagesRepo,
+  MatchConfirmContext,
+  MatchRepo,
+  NotificationRepo,
+} from "db";
 
 // Entrega de mensajes "estoy vivo" a un buscador. COMPARTIDO por dos caminos:
 //   1. POST /matches/:id/confirm (entrega en caliente al confirmar un match).
@@ -160,4 +165,100 @@ export async function deliverAliveMessage(
     );
   }
   return outcome;
+}
+
+// ── Sweep de re-entrega (issue #16 WU2) ──────────────────────────────────────
+
+/** Resultado del sweep de re-entrega de mensajes "estoy vivo". */
+export interface SweepAliveResult {
+  /** Mensajes pendientes escaneados en este barrido. */
+  readonly scanned: number;
+  /** Mensajes que quedaron entregados (o duplicados) en este barrido. */
+  readonly delivered: number;
+}
+
+export interface SweepAliveDeps {
+  readonly notificationRepo: Pick<NotificationRepo, "create">;
+  readonly aliveMessagesRepo: Pick<AliveMessagesRepo, "markDelivered" | "listUndelivered">;
+  readonly matchRepo: Pick<MatchRepo, "getConfirmedMatchIdsForPerson" | "getConfirmContext">;
+}
+
+/**
+ * Barre los mensajes "estoy vivo" NO entregados (entregado=false) y reintenta su
+ * entrega. Para cada pendiente, recorre los matches CONFIRMADOS de su persona y entrega
+ * al buscador de cada uno hasta que UNO aterrice (deliverAliveMessage marca el mensaje
+ * al entregar o al detectar un duplicado). Reutiliza getConfirmContext para NO duplicar
+ * la lógica de menores (guardrail #2).
+ *
+ * Cierra el hueco de "nunca perder": si notificationRepo.create falla de forma
+ * transitoria al confirmar, el mensaje queda pendiente y este barrido lo reintenta,
+ * sin depender de que se confirme otro match para la misma persona.
+ *
+ * STANDALONE: se registra vía setInterval en el boot (como el sweep de consents).
+ * IDEMPOTENTE: sin pendientes, delivered=0; el índice único 0012 absorbe cualquier
+ * reintento concurrente sin duplicar el aviso al mismo buscador.
+ * BEST-EFFORT: un fallo en un mensaje/match no aborta el resto. Nunca lanza al caller.
+ */
+export async function sweepUndeliveredAliveMessages(
+  deps: SweepAliveDeps,
+  log: DeliveryLogger,
+  limit = 100,
+): Promise<SweepAliveResult> {
+  const pending = await deps.aliveMessagesRepo.listUndelivered(limit);
+
+  let delivered = 0;
+  for (const msg of pending) {
+    // listUndelivered ya filtra person_id no nulo, pero el tipo lo permite: guarda.
+    if (msg.personId === null) continue;
+    const personId = msg.personId;
+
+    let matchIds: string[];
+    try {
+      matchIds = await deps.matchRepo.getConfirmedMatchIdsForPerson(personId);
+    } catch (err: unknown) {
+      log.error(
+        { err, personId, aliveMessageId: msg.id },
+        "alive-sweep: failed to load confirmed matches",
+      );
+      continue;
+    }
+
+    for (const matchId of matchIds) {
+      let ctx: MatchConfirmContext | null;
+      try {
+        ctx = await deps.matchRepo.getConfirmContext(matchId);
+      } catch (err: unknown) {
+        log.error(
+          { err, matchId, personId, aliveMessageId: msg.id },
+          "alive-sweep: failed to load confirm context",
+        );
+        continue;
+      }
+      // Búsqueda anónima o match irresoluble: no hay contacto de buscador a quien avisar.
+      if (ctx === null || ctx.buscadorContactId === null) continue;
+
+      const outcome = await deliverAliveMessage(
+        deps,
+        { id: msg.id, autorNombre: msg.autorNombre, contenido: msg.contenido, zona: msg.zona },
+        {
+          buscadorContactId: ctx.buscadorContactId,
+          channelId: ctx.channelId,
+          personId,
+          isMinor: ctx.isMinor,
+          matchId,
+        },
+        log,
+      );
+
+      // "delivered" o "duplicate": el mensaje ya quedó marcado. No entregamos a los
+      // demás matches (misma semántica que /confirm: el mensaje se entrega una vez).
+      if (outcome !== "failed") {
+        delivered++;
+        break;
+      }
+      // "failed": probamos el siguiente match confirmado (otro buscador reachable).
+    }
+  }
+
+  return { scanned: pending.length, delivered };
 }

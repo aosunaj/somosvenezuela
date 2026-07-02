@@ -342,3 +342,50 @@ describe("matchRepo.getConfirmContext", () => {
     expect(ctx).toBeNull();
   });
 });
+
+describe("matchRepo.getConfirmedMatchIdsForPerson (issue #16 WU2)", () => {
+  type QSpy = Array<{ method: string; arg0?: unknown; arg1?: unknown }>;
+
+  function makeConfirmedClient(rows: { id: string }[], spy: QSpy): DbClient {
+    const qb = {
+      select: (cols: unknown) => {
+        spy.push({ method: "select", arg0: cols });
+        return qb;
+      },
+      eq: (col: unknown, val: unknown) => {
+        spy.push({ method: "eq", arg0: col, arg1: val });
+        return qb;
+      },
+      returns: () => Promise.resolve({ data: rows, error: null }),
+    };
+    return { from: () => qb } as unknown as DbClient;
+  }
+
+  it("filtra por person_id y estado_revision='confirmado' y devuelve solo los ids", async () => {
+    const spy: QSpy = [];
+    const client = makeConfirmedClient([{ id: MATCH_ID }], spy);
+    const repo = createMatchRepo(client);
+
+    const ids = await repo.getConfirmedMatchIdsForPerson(PERSON_ID);
+
+    expect(ids).toEqual([MATCH_ID]);
+
+    const personEq = spy.find((c) => c.method === "eq" && c.arg0 === "person_id");
+    expect(personEq?.arg1).toBe(PERSON_ID);
+
+    // SOLO confirmados: nunca 'propuesto' ni 'descartado'.
+    const estadoEq = spy.find((c) => c.method === "eq" && c.arg0 === "estado_revision");
+    expect(estadoEq?.arg1).toBe("confirmado");
+    expect(estadoEq?.arg1).not.toBe("propuesto");
+  });
+
+  it("devuelve [] cuando la persona no tiene matches confirmados", async () => {
+    const spy: QSpy = [];
+    const client = makeConfirmedClient([], spy);
+    const repo = createMatchRepo(client);
+
+    const ids = await repo.getConfirmedMatchIdsForPerson(PERSON_ID);
+
+    expect(ids).toEqual([]);
+  });
+});

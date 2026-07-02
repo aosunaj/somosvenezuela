@@ -76,6 +76,10 @@ function makeFakeSpySelectClient(
       spy.push({ method: "eq", arg0: col, arg1: val });
       return queryBuilder;
     },
+    not: (col: unknown, op: unknown) => {
+      spy.push({ method: "not", arg0: col, arg1: op });
+      return queryBuilder;
+    },
     order: (col: unknown, opts: unknown) => {
       spy.push({ method: "order", arg0: col, arg1: opts });
       return queryBuilder;
@@ -242,6 +246,45 @@ describe("AliveMessagesRepo.getPendingByPersonId", () => {
     const repo = createAliveMessagesRepo(client);
 
     const results = await repo.getPendingByPersonId(SYNTH_PERSON_ID);
+
+    expect(results).toHaveLength(0);
+  });
+});
+
+describe("AliveMessagesRepo.listUndelivered", () => {
+  it("filters entregado=false + person_id not null, orders by created_at asc (para el sweep)", async () => {
+    const spy: SpyCall[] = [];
+    const pending = makeFakeRow({ person_id: SYNTH_PERSON_ID, entregado: false });
+    const client = makeFakeSpySelectClient([pending], spy);
+    const repo = createAliveMessagesRepo(client);
+
+    const results = await repo.listUndelivered(50);
+
+    // Solo NO entregados.
+    const entregadoEq = spy.find((c) => c.method === "eq" && c.arg0 === "entregado");
+    expect(entregadoEq).toBeDefined();
+    expect(entregadoEq!.arg1).toBe(false);
+
+    // person_id IS NOT NULL (sin persona no hay a quien entregar).
+    const notNull = spy.find((c) => c.method === "not" && c.arg0 === "person_id");
+    expect(notNull).toBeDefined();
+    expect(notNull!.arg1).toBe("is");
+
+    // FIFO por antigüedad.
+    const orderCall = spy.find((c) => c.method === "order" && c.arg0 === "created_at");
+    expect(orderCall).toBeDefined();
+    expect((orderCall!.arg1 as { ascending: boolean }).ascending).toBe(true);
+
+    expect(results).toHaveLength(1);
+    expect(results[0]!.entregado).toBe(false);
+  });
+
+  it("returns an empty array when nothing is pending", async () => {
+    const spy: SpyCall[] = [];
+    const client = makeFakeSpySelectClient([], spy);
+    const repo = createAliveMessagesRepo(client);
+
+    const results = await repo.listUndelivered();
 
     expect(results).toHaveLength(0);
   });

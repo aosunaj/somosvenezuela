@@ -236,6 +236,12 @@ export interface MatchRepo {
    */
   getConfirmContext(id: string): Promise<MatchConfirmContext | null>;
   /**
+   * LECTURA INTERNA. IDs de los matches CONFIRMADOS de una persona. Lo usa el sweep
+   * de re-entrega (issue #16 WU2) para reintentar entregar los mensajes "estoy vivo"
+   * pendientes a cada buscador cuya búsqueda ya fue confirmada.
+   */
+  getConfirmedMatchIdsForPerson(personId: string): Promise<string[]>;
+  /**
    * REENCUENTRO (0006). El BUSCADOR (identificado por su contacto) inicia el
    * reencuentro con una PERSONA candidata. Resuelve el match buscador<->persona, aplica
    * el GATE DE MENORES (si la persona es menor, no se conecta automaticamente) y, si
@@ -547,6 +553,21 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         channelId,
         isMinor: menor,
       };
+    },
+
+    async getConfirmedMatchIdsForPerson(personId: string): Promise<string[]> {
+      const { data, error } = await client
+        .from("matches")
+        .select("id")
+        .eq("person_id", personId)
+        .eq("estado_revision", "confirmado")
+        .returns<{ id: string }[]>();
+      if (error)
+        throw new DbError(
+          `No se pudieron obtener los matches confirmados de la persona: ${error.message}`,
+          error.code,
+        );
+      return (data ?? []).map((r) => r.id);
     },
 
     async requestReunion(input: RequestReunionInput): Promise<RequestReunionResult> {

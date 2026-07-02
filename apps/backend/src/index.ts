@@ -2,6 +2,7 @@ import { createServiceClient, createRepos, createContactRepo } from "db";
 import { buildApp } from "./app.js";
 import type { AppDeps } from "./deps.js";
 import { sweepExpiredConsents } from "./services/sweep.js";
+import { sweepUndeliveredAliveMessages } from "./services/alive-delivery.js";
 
 // Punto de entrada del backend: cablea las dependencias REALES (cliente Supabase
 // service_role + repos) y arranca el servidor Fastify.
@@ -72,9 +73,10 @@ async function main(): Promise<void> {
   // eslint-disable-next-line no-console
   console.log(`backend escuchando en el puerto ${port}`);
 
-  // SWEEP: registrar tarea de barrido de consent_sessions expiradas.
-  // Usa las dependencias ya cableadas (consentRepo + notificationRepo).
-  // Best-effort: el .catch() garantiza que un fallo no mata el proceso.
+  // SWEEP: registrar los barridos periódicos standalone. En cada tick:
+  //   1. consent_sessions expiradas (judgment-r3 item 11).
+  //   2. mensajes "estoy vivo" no entregados — re-entrega (issue #16 WU2).
+  // Best-effort: cada .catch() garantiza que un fallo no mata el proceso.
   const rawSweepMinutes = process.env["SWEEP_INTERVAL_MINUTES"];
   const sweepMinutes =
     rawSweepMinutes !== undefined && rawSweepMinutes.trim().length > 0
@@ -90,7 +92,22 @@ async function main(): Promise<void> {
       markConsentExpired: (id) => repos.consent.markConsentExpired(id),
     }).catch((err: unknown) => {
       // eslint-disable-next-line no-console
-      console.error("sweep error (best-effort, ignorado):", err);
+      console.error("sweep consents error (best-effort, ignorado):", err);
+    });
+
+    // Re-entrega de mensajes "estoy vivo" pendientes (issue #16 WU2): reintenta los
+    // que quedaron entregado=false por un fallo transitorio al confirmar. Usa el logger
+    // de Fastify (app.log) para observabilidad estructurada sin PII.
+    await sweepUndeliveredAliveMessages(
+      {
+        notificationRepo: repos.notifications,
+        aliveMessagesRepo: repos.aliveMessages,
+        matchRepo: repos.matches,
+      },
+      app.log,
+    ).catch((err: unknown) => {
+      // eslint-disable-next-line no-console
+      console.error("alive-sweep error (best-effort, ignorado):", err);
     });
   }, sweepIntervalMs);
 }

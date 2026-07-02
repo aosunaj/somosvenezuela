@@ -75,4 +75,93 @@ describe("Sweep wiring — setInterval pattern", () => {
 
     clearInterval(intervalId);
   });
+
+  // ── Alive-messages re-delivery sweep (issue #16 WU2) ───────────────────────
+
+  it("sweepUndeliveredAliveMessages fires on each interval tick", async () => {
+    const { sweepUndeliveredAliveMessages } = await import(
+      "../src/services/alive-delivery.js"
+    );
+
+    let callCount = 0;
+    const deps = {
+      notificationRepo: {
+        async create() {
+          throw new Error("no usado en este test");
+        },
+      },
+      aliveMessagesRepo: {
+        async listUndelivered() {
+          callCount++;
+          return [];
+        },
+        async markDelivered(_id: string) {},
+      },
+      matchRepo: {
+        async getConfirmedMatchIdsForPerson(_personId: string) {
+          return [];
+        },
+        async getConfirmContext(_id: string) {
+          return null;
+        },
+      },
+    };
+    const log = { error(_obj: Record<string, unknown>, _msg: string) {} };
+
+    const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises
+    const intervalId = setInterval(async () => {
+      await sweepUndeliveredAliveMessages(deps, log).catch(() => undefined);
+    }, SWEEP_INTERVAL_MS);
+
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    expect(callCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    expect(callCount).toBe(2);
+
+    clearInterval(intervalId);
+  });
+
+  it("alive sweep interval does not throw when sweep fails (best-effort)", async () => {
+    const { sweepUndeliveredAliveMessages } = await import(
+      "../src/services/alive-delivery.js"
+    );
+
+    let callCount = 0;
+    const deps = {
+      notificationRepo: {
+        async create() {
+          throw new Error("no usado en este test");
+        },
+      },
+      aliveMessagesRepo: {
+        async listUndelivered() {
+          callCount++;
+          throw new Error("BD error simulado");
+        },
+        async markDelivered(_id: string) {},
+      },
+      matchRepo: {
+        async getConfirmedMatchIdsForPerson(_personId: string) {
+          return [];
+        },
+        async getConfirmContext(_id: string) {
+          return null;
+        },
+      },
+    };
+    const log = { error(_obj: Record<string, unknown>, _msg: string) {} };
+
+    const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises
+    const intervalId = setInterval(async () => {
+      await sweepUndeliveredAliveMessages(deps, log).catch(() => undefined);
+    }, SWEEP_INTERVAL_MS);
+
+    await vi.advanceTimersByTimeAsync(SWEEP_INTERVAL_MS);
+    expect(callCount).toBe(1);
+
+    clearInterval(intervalId);
+  });
 });
