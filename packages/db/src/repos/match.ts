@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { esMenor } from "core";
 import type { PublicPerson } from "core";
 import type { DbClient } from "../client.js";
 import { DbError } from "../errors.js";
@@ -102,6 +103,15 @@ export interface MatchConfirmContext {
   buscadorContactId: string | null;
   /** Canal preferente (opt_in) del buscador, si existe. */
   channelId: string | null;
+  /**
+   * GUARDRAIL #2 (antitrata / proteccion de menores): true si la persona buscada es
+   * MENOR. Se resuelve con la regla CONSERVADORA del dominio `esMenor` (packages/core):
+   * edad<18, refuerzo en `minors` (autoritativo) o EDAD DESCONOCIDA (null) => menor
+   * (FAIL-CLOSED). La ruta de confirmacion la usa para NO entregar la zona ni el contenido
+   * del mensaje "estoy vivo" a un menor: en su lugar entrega un aviso REDACTADO que deriva
+   * a una entidad verificada. Sin personId -> false.
+   */
+  isMinor: boolean;
 }
 
 // ── Reencuentro: consentimiento bilateral (migrations/0006) ──────────────────
@@ -208,12 +218,18 @@ export interface MatchRepo {
   /**
    * ESCRITURA INTERNA. Cambia el estado de revision (confirmado/descartado) y, si
    * se indica, guarda quien lo reviso. Accion HUMANA (guardrail #4).
+   *
+   * GUARDA DE CARRERA: la transicion SOLO se aplica si el match sigue 'propuesto'.
+   * Devuelve `true` si esta llamada realmente cambio la fila (transicion aplicada),
+   * `false` si otra llamada ya lo habia revisado (0 filas afectadas). La ruta de
+   * confirmacion usa este valor para entregar los mensajes "estoy vivo" EXACTAMENTE
+   * UNA vez ante confirmaciones concurrentes del mismo match.
    */
   setEstadoRevision(
     id: string,
     estado: MatchEstadoRevision,
     revisadoPor?: string,
-  ): Promise<void>;
+  ): Promise<boolean>;
   /**
    * LECTURA INTERNA. Resuelve a quien notificar al confirmar el match: el contacto
    * del buscador de la search y, si se puede, su canal preferente. SENSIBLE.
@@ -314,13 +330,12 @@ export function createMatchRepo(client: DbClient): MatchRepo {
   }
 
   /**
-   * GATE DE MENORES (guardrail #2 antitrata). Una persona es menor si edad<18 O tiene
-   * fila en `minors` (marca de refuerzo). Defensa en profundidad sobre persons_public,
-   * que ya los excluye: aqui leemos la tabla base, asi que verificamos AMBAS condiciones
-   * explicitamente antes de iniciar cualquier intercambio.
+   * ¿La persona tiene fila de refuerzo en `minors`? Es la fuente AUTORITATIVA del gate
+   * de menores (guardrail #2 antitrata): una entrada en `minors` marca a la persona como
+   * menor con independencia de la edad declarada. Query unica reutilizada por el gate de
+   * reencuentro (`isMinor`) y por el de entrega (`getConfirmContext` via `esMenor`).
    */
-  async function isMinor(personId: string, edad: number | null): Promise<boolean> {
-    if (edad !== null && edad < 18) return true;
+  async function hasMinorReinforcement(personId: string): Promise<boolean> {
     const { data, error } = await client
       .from("minors")
       .select("id")
@@ -330,6 +345,19 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       throw new DbError(`No se pudo comprobar refuerzo de menor: ${error.message}`, error.code);
     }
     return data !== null;
+  }
+
+  /**
+   * GATE DE MENORES DEL REENCUENTRO (guardrail #2 antitrata). Una persona es menor si
+   * edad<18 O tiene fila en `minors`. COMPORTAMIENTO HISTORICO de `requestReunion`
+   * (produccion): con edad desconocida (null) y sin refuerzo, NO bloquea el reencuentro.
+   * La ENTREGA de mensajes "estoy vivo" usa en cambio la regla conservadora `esMenor` de
+   * core (edad null => menor, fail-closed); ver getConfirmContext. No unificar aqui sin
+   * re-verificar el flujo de reencuentro.
+   */
+  async function isMinor(personId: string, edad: number | null): Promise<boolean> {
+    if (edad !== null && edad < 18) return true;
+    return hasMinorReinforcement(personId);
   }
 
   /** Canal preferente (opt_in, mas antiguo) de un contacto, o null. */
@@ -440,18 +468,26 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       id: string,
       estado: MatchEstadoRevision,
       revisadoPor?: string,
-    ): Promise<void> {
+    ): Promise<boolean> {
       const estadoValidado = estadoRevisionSchema.parse(estado);
       const update: { estado_revision: MatchEstadoRevision; revisado_por?: string } = {
         estado_revision: estadoValidado,
       };
       if (revisadoPor !== undefined) update.revisado_por = revisadoPor;
 
-      const { error } = await client
+      // GUARDA DE CARRERA: la transicion SOLO dispara si el match sigue 'propuesto'.
+      // Asi dos confirmaciones concurrentes del mismo match NO revisan dos veces: solo
+      // la PRIMERA afecta una fila; la segunda obtiene 0 filas. .select('id') nos dice
+      // cuantas filas cambiaron para que la ruta entregue los mensajes una sola vez.
+      const { data, error } = await client
         .from("matches")
         .update(update)
-        .eq("id", id);
+        .eq("id", id)
+        .eq("estado_revision", "propuesto")
+        .select("id");
       if (error) throw new DbError(`No se pudo actualizar el match: ${error.message}`, error.code);
+      // 1+ filas -> esta llamada aplico la transicion; 0 filas -> ya estaba revisado.
+      return Array.isArray(data) && data.length > 0;
     },
 
     async getConfirmContext(id: string): Promise<MatchConfirmContext | null> {
@@ -489,12 +525,27 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         channelId = data?.id ?? null;
       }
 
+      // GUARDRAIL #2 (menores / antitrata): resolvemos si la persona buscada es MENOR con
+      // la regla CONSERVADORA del dominio `esMenor` (packages/core): edad<18, refuerzo en
+      // `minors` (autoritativo) o EDAD DESCONOCIDA (null) => menor (FAIL-CLOSED). La entrega
+      // expone ubicacion+contenido, asi que ante la duda tratamos como menor y entregamos el
+      // aviso redactado. NO reusamos el helper `isMinor` del reencuentro (fail-open ante edad
+      // null): asi el flujo de reencuentro en produccion queda intacto. Leemos edad de la base
+      // `persons` + refuerzo de `minors`.
+      let menor = false;
+      if (match.person_id !== null) {
+        const persona = await readPersonReunion(match.person_id);
+        const tieneRefuerzoMinors = await hasMinorReinforcement(match.person_id);
+        menor = esMenor({ edad: persona?.edad ?? null, tieneRefuerzoMinors });
+      }
+
       return {
         matchId: match.id,
         searchId: match.search_id,
         personId: match.person_id,
         buscadorContactId,
         channelId,
+        isMinor: menor,
       };
     },
 

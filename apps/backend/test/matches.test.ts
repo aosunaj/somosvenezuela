@@ -4,9 +4,8 @@ import {
   serializerCompiler,
   validatorCompiler,
 } from "fastify-type-provider-zod";
-import type { PublicPerson } from "core";
+import type { AliveMessage, PublicPerson } from "core";
 import type {
-  AliveMessage,
   AliveMessagesRepo,
   MatchConfirmContext,
   MatchEstadoRevision,
@@ -51,6 +50,13 @@ function makeCalls(): Calls {
     markedDelivered: [],
   };
 }
+
+/**
+ * Controls whether the fake setEstadoRevision reports the transition as applied.
+ * Simulates the race guard: the first concurrent confirm flips (true), a later one
+ * that finds the match already reviewed does not (false). Reset per test.
+ */
+let flipResult = true;
 
 /** Synthetic AliveMessage for tests (no PII). */
 function makeSynthMessage(id: string, autorNombre: string, contenido: string, zona: string | null = null): AliveMessage {
@@ -97,14 +103,16 @@ function fakePending(): MatchWithContext {
   };
 }
 
-/** confirmContext con buscador resoluble (caso "notifica"). */
-function contextWithBuscador(): MatchConfirmContext {
+/** confirmContext con buscador resoluble (caso "notifica"). Adulto por defecto. */
+function contextWithBuscador(overrides: Partial<MatchConfirmContext> = {}): MatchConfirmContext {
   return {
     matchId: MATCH_ID,
     searchId: SEARCH_ID,
     personId: PERSON_ID,
     buscadorContactId: CONTACT_ID,
     channelId: CHANNEL_ID,
+    isMinor: false,
+    ...overrides,
   };
 }
 
@@ -134,13 +142,31 @@ function makeFakeMatchRepo(calls: Calls, confirmCtx: MatchConfirmContext | null)
       calls.pendingListed += 1;
       return [fakePending()];
     },
-    async getById() {
-      return null;
+    async getById(id) {
+      // El match existe si hay contexto de confirmacion resoluble (misma senal de
+      // existencia que usa confirm). confirmCtx === null => match inexistente: asi
+      // discard puede devolver 404, simetrico con confirm.
+      if (confirmCtx === null) return null;
+      return {
+        id,
+        search_id: SEARCH_ID,
+        person_id: PERSON_ID,
+        pet_id: null,
+        score: 0.87,
+        metodo: "trigram",
+        estado_revision: "propuesto",
+        revisado_por: null,
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+        created_at: "2026-01-01T00:00:00.000Z",
+      };
     },
     async setEstadoRevision(id, estado, revisadoPor) {
       calls.estadoChanges.push(
         revisadoPor === undefined ? { id, estado } : { id, estado, revisadoPor },
       );
+      return flipResult;
     },
     async getConfirmContext(id) {
       calls.confirmContextFor.push(id);
@@ -199,6 +225,14 @@ function buildWith(
     serviceToken,
   });
 }
+
+// Reset module-level shared state before EVERY test so it never leaks across tests
+// (guardrail: deterministic tests). Both `pendingMessages` and `flipResult` are
+// module-scoped; without this a test that sets them would poison later tests.
+beforeEach(() => {
+  pendingMessages = [];
+  flipResult = true;
+});
 
 afterEach(async () => {
   await app.close();
@@ -289,6 +323,7 @@ describe("POST /matches/:id/confirm (x-service-token)", () => {
       personId: PERSON_ID,
       buscadorContactId: null,
       channelId: null,
+      isMinor: false,
     };
     buildWith(SERVICE_TOKEN, ctxSinBuscador);
     await app.ready();
@@ -300,6 +335,19 @@ describe("POST /matches/:id/confirm (x-service-token)", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ ok: true, notified: false });
     expect(calls.estadoChanges).toEqual([{ id: MATCH_ID, estado: "confirmado" }]);
+    expect(calls.notifications).toHaveLength(0);
+  });
+
+  it("match inexistente (getConfirmContext null) -> 404 y no confirma ni notifica", async () => {
+    buildWith(SERVICE_TOKEN, null);
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/confirm`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+    expect(res.statusCode).toBe(404);
+    expect(calls.estadoChanges).toHaveLength(0);
     expect(calls.notifications).toHaveLength(0);
   });
 });
@@ -334,6 +382,19 @@ describe("POST /matches/:id/discard (x-service-token)", () => {
       headers: { "x-service-token": SERVICE_TOKEN },
     });
     expect(res.statusCode).toBe(400);
+    expect(calls.estadoChanges).toHaveLength(0);
+  });
+
+  it("match inexistente (getById null) -> 404 y no descarta", async () => {
+    // Simetria con confirm: descartar un id que no existe NO es un 200 silencioso.
+    buildWith(SERVICE_TOKEN, null);
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/discard`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+    expect(res.statusCode).toBe(404);
     expect(calls.estadoChanges).toHaveLength(0);
   });
 });
@@ -438,6 +499,7 @@ describe("POST /matches/:id/confirm — Slice 2 entrega de mensajes estoy-vivo",
       personId: PERSON_ID,
       buscadorContactId: null,
       channelId: null,
+      isMinor: false,
     };
     buildWith(SERVICE_TOKEN, ctxSinBuscador);
     await app.ready();
@@ -505,9 +567,10 @@ describe("POST /matches/:id/confirm — Slice 2 entrega de mensajes estoy-vivo",
     expect(calls.markedDelivered).toContain(MSG_B_ID);
   });
 
-  it("guardrail PII: payload.mensaje no contiene telefono sintetico", async () => {
+  it("guardrail PII: NINGUN payload entregado contiene el CONTACT_ID del buscador", async () => {
     pendingMessages = [
       makeSynthMessage(MSG_A_ID, "Ana Lopez", "estoy bien, refugio norte"),
+      makeSynthMessage(MSG_B_ID, "Ana Lopez", "pasamos la noche bien", "Zona B"),
     ];
     buildWith(SERVICE_TOKEN);
     await app.ready();
@@ -518,12 +581,125 @@ describe("POST /matches/:id/confirm — Slice 2 entrega de mensajes estoy-vivo",
       headers: { "x-service-token": SERVICE_TOKEN },
     });
 
+    // STRENGTHENED: assert the FULL delivered payload of EVERY notification created
+    // (match + all mensaje_entregado) never carries the searcher's contact id nor a
+    // phone-like substring (guardrail #1: payload only self-authored content + ids).
+    expect(calls.notifications.length).toBeGreaterThan(0);
+    for (const notif of calls.notifications) {
+      const payloadStr = JSON.stringify(notif.payload);
+      expect(payloadStr).not.toContain(CONTACT_ID);
+      expect(payloadStr).not.toContain(CHANNEL_ID);
+      expect(payloadStr).not.toMatch(/\+58\s*4\d{9}/);
+    }
+    // And the searcher's contact id must never appear inside a payload body, even
+    // though it is (legitimately) the notification's routing contact_id field.
+    const deliveryNotifs = calls.notifications.filter((n) => n.tipo === "mensaje_entregado");
+    expect(deliveryNotifs).toHaveLength(2);
+    for (const notif of deliveryNotifs) {
+      expect(JSON.stringify(notif.payload)).not.toContain(CONTACT_ID);
+    }
+  });
+
+  // ── Change 1: minors gate (Option B — redacted notice) ─────────────────────
+  //
+  // GUARDRAIL #2 (antitrata): when the searched person is a MINOR, delivery MUST
+  // NOT include the zona nor the message content/audio. Instead it delivers a
+  // REDACTED notice that routes the searcher to a verified entity.
+
+  it("ADULTO -> entrega COMPLETA: contenido y zona del mensaje llegan al buscador", async () => {
+    pendingMessages = [
+      makeSynthMessage(MSG_A_ID, "Ana Lopez", "estoy bien, refugio norte", "Zona Secreta Norte"),
+    ];
+    buildWith(SERVICE_TOKEN, contextWithBuscador({ isMinor: false }));
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/confirm`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+    expect(res.statusCode).toBe(200);
+
     const deliveryNotifs = calls.notifications.filter((n) => n.tipo === "mensaje_entregado");
     expect(deliveryNotifs).toHaveLength(1);
-
     const payloadStr = JSON.stringify(deliveryNotifs[0]?.payload);
-    // Must not contain phone-like substring (e.g. +58 4xx or similar).
-    expect(payloadStr).not.toMatch(/\+58\s*4\d{9}/);
-    expect(payloadStr).not.toContain(CONTACT_ID);
+    // Adult: full delivery — author name, content and zona are all present.
+    expect(payloadStr).toContain("Ana Lopez");
+    expect(payloadStr).toContain("estoy bien, refugio norte");
+    expect(payloadStr).toContain("Zona Secreta Norte");
+    expect(calls.markedDelivered).toContain(MSG_A_ID);
+  });
+
+  it("MENOR -> entrega REDACTADA: sin zona, sin contenido; deriva a entidad verificada; mensaje marcado", async () => {
+    pendingMessages = [
+      makeSynthMessage(MSG_A_ID, "Ana Lopez", "estoy en el sotano del edificio 7", "Zona Secreta Norte"),
+    ];
+    buildWith(SERVICE_TOKEN, contextWithBuscador({ isMinor: true }));
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/confirm`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+    expect(res.statusCode).toBe(200);
+
+    const deliveryNotifs = calls.notifications.filter((n) => n.tipo === "mensaje_entregado");
+    expect(deliveryNotifs).toHaveLength(1);
+    const payloadStr = JSON.stringify(deliveryNotifs[0]?.payload);
+    // GUARDRAIL #2: the minor's zona and message content NEVER reach the searcher.
+    expect(payloadStr).not.toContain("Zona Secreta Norte");
+    expect(payloadStr).not.toContain("estoy en el sotano del edificio 7");
+    expect(payloadStr).not.toContain("Ana Lopez");
+    // Redacted notice routes to a verified entity.
+    expect(payloadStr).toContain("entidad verificada");
+    // The message is still marked delivered (it was handled).
+    expect(calls.markedDelivered).toContain(MSG_A_ID);
+  });
+
+  // ── Fix 2: exactly-once delivery under concurrent confirm ──────────────────
+  //
+  // Two concurrent confirms of the same match: only the FIRST flips the state and
+  // delivers. The second (flipResult=false, the guard found it already reviewed)
+  // must NOT re-notify nor re-deliver.
+
+  it("confirm concurrente: la 2da confirmacion (flip=false) NO re-notifica ni re-entrega", async () => {
+    pendingMessages = [
+      makeSynthMessage(MSG_A_ID, "Ana Lopez", "estoy bien"),
+    ];
+    // Simulate losing the race: the state guard reports 0 rows flipped.
+    flipResult = false;
+    buildWith(SERVICE_TOKEN);
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/confirm`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+    // Still a success (the match is confirmed), but delivery already happened.
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true });
+    // No notifications and no deliveries from the losing confirm.
+    expect(calls.notifications).toHaveLength(0);
+    expect(calls.markedDelivered).toHaveLength(0);
+  });
+
+  it("confirm ganador (flip=true) entrega match + mensaje exactamente una vez", async () => {
+    pendingMessages = [
+      makeSynthMessage(MSG_A_ID, "Ana Lopez", "estoy bien"),
+    ];
+    flipResult = true;
+    buildWith(SERVICE_TOKEN);
+    await app.ready();
+
+    await app.inject({
+      method: "POST",
+      url: `/matches/${MATCH_ID}/confirm`,
+      headers: { "x-service-token": SERVICE_TOKEN },
+    });
+    // 1 match + 1 mensaje_entregado; the single message is marked exactly once.
+    expect(calls.notifications).toHaveLength(2);
+    expect(calls.markedDelivered).toEqual([MSG_A_ID]);
   });
 });

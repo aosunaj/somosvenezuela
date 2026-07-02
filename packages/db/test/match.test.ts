@@ -21,6 +21,18 @@ interface Capture {
   fromRelations: string[];
   inserts: Array<{ relation: string; values: Record<string, unknown> }>;
   updates: Array<{ relation: string; values: Record<string, unknown>; id: string }>;
+  /** Precondiciones (eq mas alla de id) de la ultima UPDATE, para verificar la guarda. */
+  updateFilters: Array<Record<string, unknown>>;
+}
+
+/** Opciones del fake para probar el gate de menores en getConfirmContext. */
+interface FakeOptions {
+  /** Edad que devuelve la tabla base `persons` (default 30 = adulto). */
+  edad?: number | null;
+  /** Si la persona tiene fila en `minors` (default false). */
+  minorRow?: boolean;
+  /** Filas afectadas que devuelve la UPDATE de setEstadoRevision (default 1 = flipped). */
+  updateAffected?: number;
 }
 
 const personPublicRow: PersonPublicRow = {
@@ -48,13 +60,20 @@ const personPublicRow: PersonPublicRow = {
 function makeFakeClient(
   matchRow: MatchRow | null,
   capture: Capture,
+  options: FakeOptions = {},
 ): DbClient {
+  const edad = options.edad === undefined ? 30 : options.edad;
+  const minorRow = options.minorRow ?? false;
+  const updateAffected = options.updateAffected ?? 1;
+
   const makeBuilder = (relation: string): Record<string, unknown> => {
     let mode: "select" | "insert" | "update" = "select";
     let insertValues: Record<string, unknown> | null = null;
     let updateValues: Record<string, unknown> | null = null;
     let idFilter: string | null = null;
     let selectedColumns: string[] | null = null;
+    // Precondiciones eq (mas alla de id) acumuladas para la UPDATE con guarda.
+    const updateEqFilters: Record<string, unknown> = {};
 
     // Fila "completa" por relacion. El fake PROYECTA segun .select() para reflejar
     // PostgREST: una consulta solo devuelve las columnas pedidas (asi una columna
@@ -68,6 +87,14 @@ function makeFakeClient(
       }
       if (relation === "persons_public") {
         return personPublicRow as unknown as Record<string, unknown>;
+      }
+      // Base `persons`: solo edad + contact_id (gate de menores de getConfirmContext).
+      if (relation === "persons") {
+        return { edad, contact_id: CONTACT_ID };
+      }
+      // Refuerzo de menor: una fila si minorRow, null en caso contrario.
+      if (relation === "minors") {
+        return minorRow ? { id: "minor-row" } : null;
       }
       if (relation === "channels") return { id: CHANNEL_ID };
       return null;
@@ -85,10 +112,25 @@ function makeFakeClient(
       return projected;
     };
 
+    /** Ejecuta la UPDATE con guarda: captura filtros/valores y devuelve filas afectadas. */
+    const runUpdate = (): { data: Array<{ id: string }>; error: null } => {
+      if (idFilter !== null && updateValues !== null) {
+        capture.updates.push({ relation, values: updateValues, id: idFilter });
+        capture.updateFilters.push({ ...updateEqFilters });
+      }
+      const rows: Array<{ id: string }> =
+        updateAffected > 0 ? Array.from({ length: updateAffected }, () => ({ id: idFilter ?? MATCH_ID })) : [];
+      return { data: rows, error: null };
+    };
+
     const builder: Record<string, unknown> = {
       select: (columns?: string) => {
         if (typeof columns === "string") {
           selectedColumns = columns.split(",").map((c) => c.trim());
+        }
+        // En modo update, `.select('id')` cierra la cadena y se AWAITA: thenable.
+        if (mode === "update") {
+          return { then: (resolve: (v: unknown) => void) => resolve(runUpdate()) };
         }
         return builder;
       },
@@ -107,10 +149,7 @@ function makeFakeClient(
       },
       eq: (column: string, value: unknown) => {
         if (column === "id") idFilter = value as string;
-        if (mode === "update" && idFilter !== null && updateValues !== null) {
-          capture.updates.push({ relation, values: updateValues, id: idFilter });
-          return Promise.resolve({ error: null });
-        }
+        else if (mode === "update") updateEqFilters[column] = value;
         return builder;
       },
       returns: () => Promise.resolve({ data: matchRow ? [matchRow] : [], error: null }),
@@ -148,7 +187,7 @@ function makeFakeClient(
 }
 
 function emptyCapture(): Capture {
-  return { fromRelations: [], inserts: [], updates: [] };
+  return { fromRelations: [], inserts: [], updates: [], updateFilters: [] };
 }
 
 const baseMatchRow: MatchRow = {
@@ -195,12 +234,13 @@ describe("matchRepo.create", () => {
 });
 
 describe("matchRepo.setEstadoRevision", () => {
-  it("actualiza estado y revisado_por sobre 'matches'", async () => {
+  it("actualiza estado y revisado_por sobre 'matches' con guarda estado_revision='propuesto'", async () => {
     const capture = emptyCapture();
     const repo = createMatchRepo(makeFakeClient(baseMatchRow, capture));
 
-    await repo.setEstadoRevision(MATCH_ID, "confirmado", "operador-1");
+    const flipped = await repo.setEstadoRevision(MATCH_ID, "confirmado", "operador-1");
 
+    expect(flipped).toBe(true);
     expect(capture.updates).toHaveLength(1);
     expect(capture.updates[0]?.relation).toBe("matches");
     expect(capture.updates[0]?.values).toEqual({
@@ -208,6 +248,8 @@ describe("matchRepo.setEstadoRevision", () => {
       revisado_por: "operador-1",
     });
     expect(capture.updates[0]?.id).toBe(MATCH_ID);
+    // GUARDA DE CARRERA: la UPDATE lleva la precondicion estado_revision='propuesto'.
+    expect(capture.updateFilters[0]).toEqual({ estado_revision: "propuesto" });
   });
 
   it("descarta sin revisor (no incluye revisado_por)", async () => {
@@ -217,6 +259,16 @@ describe("matchRepo.setEstadoRevision", () => {
     await repo.setEstadoRevision(MATCH_ID, "descartado");
 
     expect(capture.updates[0]?.values).toEqual({ estado_revision: "descartado" });
+  });
+
+  it("devuelve false si la UPDATE no afecto filas (match ya revisado por otra llamada)", async () => {
+    const capture = emptyCapture();
+    // updateAffected=0 simula que la guarda estado_revision='propuesto' no matcheo.
+    const repo = createMatchRepo(makeFakeClient(baseMatchRow, capture, { updateAffected: 0 }));
+
+    const flipped = await repo.setEstadoRevision(MATCH_ID, "confirmado", "operador-1");
+
+    expect(flipped).toBe(false);
   });
 });
 
@@ -244,9 +296,9 @@ describe("matchRepo.listPendingWithContext", () => {
 });
 
 describe("matchRepo.getConfirmContext", () => {
-  it("resuelve buscador_contact_id (SENSIBLE, solo backend) y su canal preferente", async () => {
+  it("resuelve buscador_contact_id (SENSIBLE, solo backend) y su canal preferente; adulto -> isMinor=false", async () => {
     const capture = emptyCapture();
-    const repo = createMatchRepo(makeFakeClient(baseMatchRow, capture));
+    const repo = createMatchRepo(makeFakeClient(baseMatchRow, capture, { edad: 30 }));
 
     const ctx = await repo.getConfirmContext(MATCH_ID);
 
@@ -255,6 +307,33 @@ describe("matchRepo.getConfirmContext", () => {
     expect(ctx?.channelId).toBe(CHANNEL_ID);
     expect(ctx?.searchId).toBe(SEARCH_ID);
     expect(ctx?.personId).toBe(PERSON_ID);
+    expect(ctx?.isMinor).toBe(false);
+  });
+
+  it("GUARDRAIL #2: persona con edad<18 -> isMinor=true", async () => {
+    const repo = createMatchRepo(makeFakeClient(baseMatchRow, emptyCapture(), { edad: 12 }));
+    const ctx = await repo.getConfirmContext(MATCH_ID);
+    expect(ctx?.isMinor).toBe(true);
+  });
+
+  it("GUARDRAIL #2: persona con refuerzo en `minors` (aunque edad>=18) -> isMinor=true", async () => {
+    const repo = createMatchRepo(
+      makeFakeClient(baseMatchRow, emptyCapture(), { edad: 40, minorRow: true }),
+    );
+    const ctx = await repo.getConfirmContext(MATCH_ID);
+    expect(ctx?.isMinor).toBe(true);
+  });
+
+  it("GUARDRAIL #2 (FAIL-CLOSED): edad DESCONOCIDA (null) sin refuerzo -> isMinor=true", async () => {
+    // Antitrata: una persona con edad null y sin fila en `minors` NO puede afirmar
+    // adultez. La ENTREGA debe tratarla como MENOR (aviso redactado): nunca exponer
+    // zona ni contenido ante la duda. Cierra el fail-open del helper de reencuentro
+    // en la ruta de entrega (regla conservadora `esMenor` de core).
+    const repo = createMatchRepo(
+      makeFakeClient(baseMatchRow, emptyCapture(), { edad: null, minorRow: false }),
+    );
+    const ctx = await repo.getConfirmContext(MATCH_ID);
+    expect(ctx?.isMinor).toBe(true);
   });
 
   it("devuelve null si el match no existe", async () => {

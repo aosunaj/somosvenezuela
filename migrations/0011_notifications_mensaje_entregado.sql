@@ -14,9 +14,11 @@
 -- GUARDRAIL #1 (privacidad): the payload carries only the author's self-authored
 -- content + internal ids. Never the buscador's phone or contact_id.
 --
--- IDEMPOTENCY: dropping and re-adding a named constraint is idempotent as long
--- as the migration runner (schema_migrations ledger) ensures it runs only once.
+-- IDEMPOTENCY: we DROP CONSTRAINT IF EXISTS before re-adding it, so the migration
+-- is safe to re-run even if it partially applied (e.g. the drop succeeded but the
+-- add did not, or the ledger lost track). The live constraint is named
+-- notifications_tipo_check (PostgreSQL's auto-generated name for the tipo CHECK).
 
-ALTER TABLE notifications DROP CONSTRAINT notifications_tipo_check;
+ALTER TABLE notifications DROP CONSTRAINT IF EXISTS notifications_tipo_check;
 ALTER TABLE notifications ADD CONSTRAINT notifications_tipo_check
   CHECK (tipo IN ('match', 'alerta', 'info', 'mensaje_entregado'));
