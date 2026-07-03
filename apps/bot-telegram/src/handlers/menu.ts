@@ -40,6 +40,14 @@ export interface MenuCallbackDeps {
    * el handler del menu no acople al backend ni duplique la ejecucion de efectos.
    */
   readonly runMachineCommand: (chatId: number, command: string) => Promise<void>;
+  /**
+   * FIX 1 (judgment-day): true si el llamador (handle-update.ts) YA mando el ACK de este
+   * callback_query, ANTES de tomar el ChatLock (para que el spinner no espere una tarea
+   * lenta en curso del mismo chat). Por defecto false/undefined: el handler ACKea aqui
+   * mismo, como antes (comportamiento previo para quien lo llama de forma aislada, p. ej.
+   * los tests unitarios de este handler).
+   */
+  readonly skipAck?: boolean;
 }
 
 /**
@@ -71,10 +79,20 @@ export async function handleMenuCallbackQuery(
 
   // ACUSE SIEMPRE, antes de cualquier otra decision: apaga el spinner del boton aunque
   // el callback sea de una entrada desconocida o de otra funcion futura. Best-effort.
-  try {
-    await deps.transport.answerCallbackQuery(cq.id);
-  } catch {
-    // No fatal: si Telegram no recibe el ACK, el icono de carga desaparece solo.
+  //
+  // FIX 1: si `handle-update.ts` ya mando este ACK ANTES del ChatLock (`skipAck`), no lo
+  // repetimos (evita un doble answerCallbackQuery sin motivo). Si no vino con `skipAck`
+  // (p. ej. quien llama a este handler de forma aislada), se comporta como antes.
+  //
+  // FIX 4 (defensivo): `cq.id` puede faltar si el saneo tolera una forma inesperada del
+  // callback_query (ver telegram-types.ts). Sin `id` no hay como acusar (Telegram lo
+  // exige), asi que solo lo intentamos si vino.
+  if (deps.skipAck !== true && cq.id !== undefined) {
+    try {
+      await deps.transport.answerCallbackQuery(cq.id);
+    } catch {
+      // No fatal: si Telegram no recibe el ACK, el icono de carga desaparece solo.
+    }
   }
 
   const data = cq.data;

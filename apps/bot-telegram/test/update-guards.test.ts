@@ -114,6 +114,52 @@ describe("ChatLock", () => {
   });
 });
 
+/** Update de Telegram con un callback_query (toque de boton inline) del chat CHAT. */
+function callbackUpdate(data: string, updateId = 1): unknown {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `cbq-${updateId}`,
+      from: { id: CHAT, is_bot: false, first_name: "Test" },
+      message: { message_id: 1, chat: { id: CHAT, type: "private" } },
+      data,
+    },
+  };
+}
+
+// FIX 1 (judgment-day): el ACK del callback_query (apaga el spinner del boton) NO debe
+// quedar encolado detras del ChatLock. Si el mismo chat tiene una tarea LENTA en curso
+// (busqueda/registro con cold start ~30s), un callback que llegue mientras tanto debe
+// recibir su ACK de inmediato, sin esperar a que la tarea lenta libere el lock.
+describe("FIX 1: el ACK del callback no espera al ChatLock", () => {
+  it("un callback_query del MISMO chat recibe el ACK de inmediato aunque haya una tarea lenta en curso", async () => {
+    const lock = new ChatLock();
+    const { deps, transport } = makeGuardedDeps(new FakeBackend(), { locks: lock });
+
+    let releaseSlow = (): void => {};
+    const gate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+
+    // Ocupamos el lock del chat con una tarea lenta (simula busqueda/registro con
+    // cold start ~30s) que NO libera hasta que la sueltemos manualmente.
+    const slow = lock.run(CHAT, async () => {
+      await gate;
+    });
+
+    // Mientras la tarea lenta sigue en curso llega un callback_query del MISMO chat.
+    const ackPromise = handleUpdate(callbackUpdate("menu:help", 500), deps);
+
+    // Dejamos correr microtasks SIN liberar la tarea lenta: el ACK ya debio llegar.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transport.answeredCallbacks).toContain("cbq-500");
+
+    releaseSlow();
+    await Promise.all([slow, ackPromise]);
+  });
+});
+
 describe("idempotencia por update_id (integracion)", () => {
   it("descarta un update con update_id repetido sin reprocesar efectos", async () => {
     const { deps, transport } = makeGuardedDeps(new FakeBackend(), {

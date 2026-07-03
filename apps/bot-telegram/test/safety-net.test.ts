@@ -144,3 +144,33 @@ describe("red de seguridad: excepcion no atrapada durante el envio", () => {
     expect(backend.registerCalls).toHaveLength(1);
   });
 });
+
+// FIX 3 (judgment-day): el envio FINAL de RESCUE (rama `sentCount === 0`, sin haber
+// entrado por el catch de arriba) tampoco estaba en try/catch, a diferencia del RESCUE
+// que si esta protegido en el bloque catch. Con la Fase B, mas caminos de callback
+// llegan a esa rama (p. ej. un callback_query desconocido que no dispara nada). Debe
+// ser best-effort: si tambien falla, NO debe propagar y reventar `handleUpdate`.
+describe("red de seguridad: el RESCUE final tambien es best-effort", () => {
+  it("si el RESCUE final (sin respuestas previas) tambien falla al enviarse, handleUpdate no revienta", async () => {
+    const backend = new FakeBackend();
+    // throwOnCall: 1 hace fallar el UNICO sendMessage de este camino: el RESCUE final
+    // (el ACK del callback no cuenta como sendMessage en FakeTransport).
+    const transport = new FakeTransport({ throwOnCall: 1 });
+    const sessions = new InMemorySessionStore();
+    const deps: UpdateDeps = { transport, backend, sessions };
+
+    // Callback_query DESCONOCIDO: se acusa (ACK) pero no dispara ninguna respuesta,
+    // asi que cae en la rama `sentCount === 0` del RESCUE final.
+    const update = {
+      update_id: 1,
+      callback_query: {
+        id: "cbq-fix3",
+        from: { id: CHAT, is_bot: false, first_name: "Test" },
+        message: { message_id: 1, chat: { id: CHAT, type: "private" } },
+        data: "other:accion_desconocida",
+      },
+    };
+
+    await expect(handleUpdate(update, deps)).resolves.toBeUndefined();
+  });
+});

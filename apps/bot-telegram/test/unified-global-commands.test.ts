@@ -83,3 +83,72 @@ describe("paridad text/caption dentro de unified_entry", () => {
     expect(transport.sent.length).toBeGreaterThan(0);
   });
 });
+
+// FIX 2 (judgment-day): GLOBAL_RESET_COMMANDS solo tenia /ayuda y /cancelar. Cualquier
+// OTRO comando global (/borrar, /rescatado, /puntos, /necesidades...) se tragaba como
+// texto de busqueda dentro de unified_entry en vez de sacar a la persona del flujo.
+describe("FIX 2: otros comandos globales tambien salen de unified_entry (no solo /ayuda y /cancelar)", () => {
+  it("/borrar sale del flujo unificado y lista los registros propios (no dispara busqueda)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("/borrar"), deps);
+
+    // No se trago como texto de busqueda: la maquina atendio /borrar (list_my_persons).
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(backend.listMyPersonsCalls).toHaveLength(1);
+    expect((sessions.get(CHAT) as ConversationState).flow).not.toBe("unified_entry");
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("/rescatado sale del flujo unificado y arranca mark_found (no dispara busqueda)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("/rescatado"), deps);
+
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(backend.listMyPersonsCalls).toHaveLength(1);
+    expect((sessions.get(CHAT) as ConversationState).flow).not.toBe("unified_entry");
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("/puntos sale del flujo unificado y muestra las zonas (no dispara busqueda)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("/puntos"), deps);
+
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(backend.listZonesCalls).toBe(1);
+    expect((sessions.get(CHAT) as ConversationState).flow).not.toBe("unified_entry");
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("/necesidades sale del flujo unificado y muestra las necesidades (no dispara busqueda)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("/necesidades"), deps);
+
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(backend.listNeedsCalls).toBe(1);
+    expect((sessions.get(CHAT) as ConversationState).flow).not.toBe("unified_entry");
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("caso feliz intacto: un termino de busqueda normal (no-comando) SIGUE disparando la busqueda", async () => {
+    const backend = new FakeBackend();
+    const { deps, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("Rocío"), deps);
+
+    expect(backend.searchCalls).toHaveLength(1);
+    expect(backend.searchCalls[0]?.query).toBe("Rocío");
+  });
+});

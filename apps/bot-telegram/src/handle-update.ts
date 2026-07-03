@@ -1,5 +1,6 @@
 import {
   initialState,
+  isGlobalCommand,
   step,
   RESCUE,
   WELCOME,
@@ -81,13 +82,6 @@ const COMMANDS: Record<string, string> = {
   "/cancel": "/cancelar",
 };
 
-/**
- * Comandos globales de SALIDA (ya normalizados): deben llegar SIEMPRE a la maquina para
- * sacar a la persona de cualquier flujo, incluido unified_entry. `/start` se atiende
- * aparte (emite el menu inline), por eso no esta aqui.
- */
-const GLOBAL_RESET_COMMANDS: ReadonlySet<string> = new Set(["/ayuda", "/cancelar"]);
-
 // REENCUENTRO — comandos GLOBALES del REGISTRANTE. Responden a una notificacion PUSH
 // ("alguien busca a quien registraste; /conectar o /rechazar"). Se manejan FUERA de la
 // maquina de conversacion: la notificacion es push y la sesion del bot es in-memory por
@@ -149,6 +143,17 @@ const RELAY_REVEAL_FAILED =
  *  2. Lock por chatId: serializa el procesamiento del mismo chat para que un doble-tap de
  *     "Confirmar" no dispare dos escrituras (doble create).
  * Ambas guardas son opcionales: si no se inyectan (tests), el comportamiento es el previo.
+ *
+ * FIX 1 (judgment-day, invariante de Fase B): el ACK de un callback_query (apaga el
+ * spinner del boton) se manda AQUI, ANTES del ChatLock. Antes de este fix, el ACK vivia
+ * dentro de `handleMenuCallbackQuery`, que corre DENTRO de `processUpdate`, que corre
+ * DENTRO de `locks.run(chatId, ...)`: si el mismo chat tenia una tarea LENTA en curso
+ * (busqueda/registro con cold start ~30s), el callback quedaba encolado detras del lock
+ * y el spinner giraba hasta que esa tarea terminara. El ACK es rapido, idempotente y NO
+ * depende del estado de la conversacion: no hay razon para serializarlo con el resto del
+ * chat. El DESPACHO del callback (que efecto dispara, que responde) SI sigue dentro del
+ * lock (mas abajo, en `dispatch` -> `handleMenuCallbackQuery`), porque eso si puede
+ * escribir estado y necesita la misma exclusion mutua que el resto de los updates.
  */
 export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
   const updateId = extractUpdateId(rawUpdate);
@@ -157,12 +162,26 @@ export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promis
     return;
   }
 
+  // ACK temprano del callback_query (ver FIX 1 arriba): fuera del lock, best-effort. Si
+  // falla aqui, `handleMenuCallbackQuery` (dentro del lock, mas abajo) lo reintenta, asi
+  // el spinner igual se apaga tarde o temprano.
+  const earlyCallbackQueryId = extractCallbackQueryId(rawUpdate);
+  let ackedEarly = false;
+  if (earlyCallbackQueryId !== null) {
+    try {
+      await deps.transport.answerCallbackQuery(earlyCallbackQueryId);
+      ackedEarly = true;
+    } catch {
+      // Best-effort: el reintento (no condicionado a `ackedEarly`) sigue mas abajo.
+    }
+  }
+
   const chatId = rescueChatId(rawUpdate);
   if (deps.locks !== undefined && chatId !== null) {
-    await deps.locks.run(chatId, () => processUpdate(rawUpdate, deps));
+    await deps.locks.run(chatId, () => processUpdate(rawUpdate, deps, ackedEarly));
     return;
   }
-  await processUpdate(rawUpdate, deps);
+  await processUpdate(rawUpdate, deps, ackedEarly);
 }
 
 /** Extrae el `update_id` de cualquier update saneado (para la dedup). */
@@ -172,12 +191,29 @@ function extractUpdateId(rawUpdate: unknown): number | null {
 }
 
 /**
+ * Extrae el `id` del `callback_query` de un update saneado, o `null` si el update no
+ * trae uno (o si le falta el `id`; FIX 4 hace el saneo tolerante ante esa forma rara).
+ */
+function extractCallbackQueryId(rawUpdate: unknown): string | null {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  if (!parsed.success) return null;
+  return parsed.data.callback_query?.id ?? null;
+}
+
+/**
  * Procesa un update envolviendo el despacho con una RED DE SEGURIDAD final: si el update
  * trae contenido real de un chat de usuario y, tras procesarlo, NO se emitio ninguna
  * respuesta, envia un mensaje de rescate para no dejar a la persona colgada. Los updates
  * legitimamente ignorables (sin `message`) no disparan el rescate.
+ *
+ * `ackedEarly` (FIX 1): true si `handleUpdate` ya mando el ACK del callback_query ANTES
+ * del ChatLock. Se propaga a `dispatch` para que `handleMenuCallbackQuery` no lo repita.
  */
-async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
+async function processUpdate(
+  rawUpdate: unknown,
+  deps: UpdateDeps,
+  ackedEarly = false,
+): Promise<void> {
   // Contamos las respuestas emitidas envolviendo el transporte. Todos los caminos de
   // `dispatch` (y sus sub-handlers) envian por esta instancia, asi que el contador es fiable.
   let sentCount = 0;
@@ -202,7 +238,7 @@ async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void
   };
 
   try {
-    await dispatch(rawUpdate, { ...deps, transport: countingTransport });
+    await dispatch(rawUpdate, { ...deps, transport: countingTransport }, ackedEarly);
   } catch (error) {
     // RED DE SEGURIDAD FINAL: si `dispatch` (o cualquier `sendMessage` que dispare
     // dentro, p. ej. por un timeout de `fetchWithTimeout` o un `!res.ok` de la API de
@@ -237,7 +273,15 @@ async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void
   if (sentCount > 0) return;
   const chatId = rescueChatId(rawUpdate);
   if (chatId !== null) {
-    await deps.transport.sendMessage(chatId, RESCUE);
+    // FIX 3 (judgment-day): tambien best-effort, en simetria con el RESCUE del catch de
+    // arriba. Con la Fase B, mas caminos de callback llegan a esta rama (p. ej. un
+    // callback_query desconocido que no dispara ninguna respuesta); si este envio
+    // tambien fallara, no queremos que la excepcion escape de `processUpdate` sin atrapar.
+    try {
+      await deps.transport.sendMessage(chatId, RESCUE);
+    } catch {
+      // Best-effort: si tambien falla el envio de rescate, no hay mas margen aqui.
+    }
   }
 }
 
@@ -266,8 +310,15 @@ function rescueChatId(rawUpdate: unknown): number | null {
 /**
  * Procesa un update crudo de Telegram de principio a fin. No lanza ante updates
  * raros (los ignora) ni ante fallos del backend (responde un mensaje amable).
+ *
+ * `ackedEarly` (FIX 1): true si `handleUpdate` ya mando el ACK del callback_query antes
+ * del ChatLock; se pasa como `skipAck` a `handleMenuCallbackQuery` para no repetirlo.
  */
-async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
+async function dispatch(
+  rawUpdate: unknown,
+  deps: UpdateDeps,
+  ackedEarly = false,
+): Promise<void> {
   // 0) Menu inline (callback_query): intercept ANTES de parsear mensaje.
   //    handleMenuCallbackQuery retorna true si lo manejo; false si no aplica.
   //
@@ -275,7 +326,10 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
   // UnifiedEntryState in addition to ConversationState. We bridge via an adapter
   // that satisfies the wider type. The cast in get() is safe: ConversationState
   // is always a valid PersistableState. The set() cast is also safe because the
-  // menu handler only ever writes back a state that originated from the machine.
+  // menu handler only ever writes back a state that originated from the machine
+  // OR from `SEARCH_REGISTER_PERSON`/`SEARCH_REGISTER_PET`, que escriben un
+  // `UnifiedEntryState` fresco (`initialUnifiedEntryState`), tambien valido en
+  // `PersistableState`.
   if (
     await handleMenuCallbackQuery(rawUpdate, {
       transport: deps.transport,
@@ -294,6 +348,9 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
       // dispatchMenuEntry deja de ser codigo muerto: los efectos SI corren y persisten.
       runMachineCommand: (chatId: number, command: string) =>
         runConversation(chatId, { kind: "command", command }, deps),
+      // FIX 1: si `handleUpdate` ya ACKeo este callback_query ANTES del ChatLock, no lo
+      // repetimos aqui (evita un doble answerCallbackQuery sin motivo).
+      skipAck: ackedEarly,
     })
   )
     return;
@@ -338,11 +395,14 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
   // cuando AMBAS partes lo pidieron (guardrail #1: el telefono nunca viaja hasta entonces).
   if (await handleCompartirContacto(chatId, content, deps)) return;
 
-  // B4: los comandos globales de salida (/ayuda, /cancelar) deben llegar SIEMPRE a la
-  // maquina para SALIR de cualquier flujo, aunque la sesion este en unified_entry. Sin
-  // esto, el handler unificado los tragaria como texto de busqueda y dejaria a la persona
-  // atrapada en el flujo. (/start ya se atendio arriba con el menu inline.)
-  const isGlobalReset = GLOBAL_RESET_COMMANDS.has(globalCommand(content));
+  // FIX 2 (judgment-day): TODO comando global reconocido por la maquina de `core` (no
+  // solo /ayuda y /cancelar: tambien /borrar, /rescatado, /puntos, /necesidades... via
+  // `isGlobalCommand`, que espeja `CMD_TO_FLOW`) debe llegar SIEMPRE a la maquina para
+  // SALIR de cualquier flujo, aunque la sesion este en unified_entry. Antes de este fix,
+  // la lista local (`GLOBAL_RESET_COMMANDS`) solo tenia /ayuda y /cancelar: cualquier
+  // OTRO comando global se tragaba como texto de busqueda dentro de unified_entry en vez
+  // de sacar a la persona del flujo. (/start ya se atendio arriba con el menu inline.)
+  const isGlobalReset = isGlobalCommand(globalCommand(content));
 
   // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja (salvo que
   // sea un comando global de salida, que debe ir a la maquina).

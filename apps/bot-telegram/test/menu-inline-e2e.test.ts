@@ -143,6 +143,16 @@ describe("menu inline M-1 end-to-end: cada boton arranca su flujo y responde", (
     expect(transport.sent.length).toBeGreaterThan(0);
   });
 
+  // Extra (judgment-day): antes solo lo cubria el loop generico de ALL_ENTRIES; se
+  // agrega una asercion dedicada (espeja person_rescued) para pet_rescued.
+  it("pet_rescued arranca el flujo mark_found (list_my_persons)", async () => {
+    const { deps, transport, backend } = makeDeps(fullBackend());
+    await handleUpdate(menuTap("menu:pet_rescued"), deps);
+
+    expect(backend.listMyPersonsCalls).toHaveLength(1);
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
   it("help muestra el mensaje de ayuda", async () => {
     const { deps, transport } = makeDeps(fullBackend());
     await handleUpdate(menuTap("menu:help"), deps);
