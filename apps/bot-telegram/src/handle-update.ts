@@ -2,6 +2,7 @@ import {
   initialState,
   step,
   RESCUE,
+  WELCOME,
   type ConversationInput,
   type ConversationState,
   type Effect,
@@ -9,6 +10,7 @@ import {
   type Reply,
   type StepResult,
 } from "core";
+import { menuInlineButtons } from "core/menu";
 import { scanRelayContent } from "core/utils/scanRelayContent";
 import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
@@ -280,6 +282,11 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
           deps.sessions.set(chatId, state as Parameters<typeof deps.sessions.set>[1]);
         },
       },
+      // Los botones del menu que arrancan un flujo de la maquina se ejecutan por el
+      // MISMO pipeline que el texto (step -> replies -> efecto -> re-inyeccion). Asi
+      // dispatchMenuEntry deja de ser codigo muerto: los efectos SI corren y persisten.
+      runMachineCommand: (chatId: number, command: string) =>
+        runConversation(chatId, { kind: "command", command }, deps),
     })
   )
     return;
@@ -299,6 +306,15 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
     // Contenido sin texto (foto sola, sticker, ubicacion...): guiamos en vez de
     // descartar en silencio, para no dejar a la persona colgada sin respuesta.
     await deps.transport.sendMessage(chatId, NO_TEXT_CONTENT);
+    return;
+  }
+
+  // /start: emite el MENU INLINE M-1 (Fase B) y vuelve la sesion a idle. Se atiende ANTES
+  // que el handler unificado para que /start SIEMPRE saque a la persona de cualquier flujo
+  // (incluido unified_entry) y le muestre el menu, en vez de tragarse como texto de busqueda.
+  if (globalCommand(content) === "/start") {
+    await sendMainMenu(chatId, deps.transport);
+    deps.sessions.set(chatId, initialState);
     return;
   }
 
@@ -479,6 +495,27 @@ function parseCommandVerb(text: string): string {
   const trimmed = text.trim();
   if (!trimmed.startsWith("/")) return "";
   return trimmed.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
+}
+
+/**
+ * Devuelve el comando GLOBAL normalizado del texto (aplicando alias como /help->/ayuda,
+ * /cancel->/cancelar), o "" si el texto no es un comando. Usa el mismo mapa `COMMANDS`
+ * que `toInput`, para que la deteccion de comandos globales coincida con la maquina.
+ */
+function globalCommand(content: string): string {
+  const verb = parseCommandVerb(content);
+  if (verb === "") return "";
+  return COMMANDS[verb] ?? verb;
+}
+
+/**
+ * Envia el MENU PRINCIPAL M-1 como teclado INLINE (Fase B): el saludo de bienvenida
+ * (`WELCOME`) mas los 8 botones inline de `menuInlineButtons()` (callback_data "menu:*").
+ * Los flujos internos (registrar/buscar/confirmar) siguen usando el reply keyboard de la
+ * maquina; solo el menu principal usa botones inline (un toque -> callback_query).
+ */
+async function sendMainMenu(chatId: number, transport: TelegramTransport): Promise<void> {
+  await transport.sendInlineKeyboard(chatId, WELCOME, menuInlineButtons());
 }
 
 // ── Reunion consent (commands /conectar | /rechazar) ─────────────────────────

@@ -8,7 +8,7 @@
 // El llamador (handle-update.ts) debe comprobar el resultado y seguir con el
 // flujo normal si es false.
 
-import { step, initialState, type ConversationState } from "core";
+import type { ConversationState } from "core";
 import {
   resolveMenuCallbackData,
   MENU_ENTRY_IDS,
@@ -33,6 +33,13 @@ export interface MenuCallbackDeps {
     get(chatId: number): PersistableState | undefined;
     set(chatId: number, state: PersistableState): void;
   };
+  /**
+   * Ejecuta un comando de la maquina (/puntos, /borrar, /ayuda...) por el MISMO pipeline
+   * que el texto: step -> envia replies -> ejecuta el efecto -> re-inyecta el resultado ->
+   * envia la respuesta final -> persiste el estado. Inyectado por el orquestador para que
+   * el handler del menu no acople al backend ni duplique la ejecucion de efectos.
+   */
+  readonly runMachineCommand: (chatId: number, command: string) => Promise<void>;
 }
 
 /**
@@ -86,99 +93,65 @@ export async function handleMenuCallbackQuery(
 }
 
 /**
- * Despacha la entrada del menu seleccionada al flujo correcto.
- * Usa la maquina existente para las entradas que ya entiende, e inicia el
- * flujo unificado U-1 para las nuevas entradas del menu M-1.
+ * Despacha la entrada del menu seleccionada al flujo correcto:
+ *  - Persona / Mascota: inician el flujo unificado U-1 (el estado lo maneja luego el
+ *    handler de unified-entry con el siguiente texto).
+ *  - El resto: delegan en `runMachineCommand`, que ejecuta el comando de la maquina por
+ *    el MISMO pipeline que el texto (incluida la ejecucion del efecto y su persistencia).
+ *    Asi los botones de puntos/necesidades/borrar/rescatado —que emiten un efecto y antes
+ *    respondian CERO mensajes— ahora si arrancan su flujo y responden.
  */
 async function dispatchMenuEntry(
   chatId: number,
   entryId: MenuEntryId,
   deps: MenuCallbackDeps,
 ): Promise<void> {
-  const current = (deps.sessions.get(chatId) as ConversationState | undefined) ?? initialState;
-
   switch (entryId) {
-    case MENU_ENTRY_IDS.SEARCH_REGISTER_PERSON: {
+    case MENU_ENTRY_IDS.SEARCH_REGISTER_PERSON:
       // Inicia el flujo unificado U-1 para personas.
-      const unifiedState = initialUnifiedEntryState("person");
-      deps.sessions.set(chatId, unifiedState as unknown as ConversationState);
+      deps.sessions.set(chatId, initialUnifiedEntryState("person"));
       await deps.transport.sendMessage(
         chatId,
         "Cuentanos sobre la persona que buscas: nombre, apellidos, edad, zona o senas. " +
-        "Con cualquier dato que conozcas podemos buscar.",
+          "Con cualquier dato que conozcas podemos buscar.",
       );
-      break;
-    }
+      return;
 
-    case MENU_ENTRY_IDS.SEARCH_REGISTER_PET: {
+    case MENU_ENTRY_IDS.SEARCH_REGISTER_PET:
       // Inicia el flujo unificado U-1 para mascotas.
-      const unifiedState = initialUnifiedEntryState("pet");
-      deps.sessions.set(chatId, unifiedState as unknown as ConversationState);
+      deps.sessions.set(chatId, initialUnifiedEntryState("pet"));
       await deps.transport.sendMessage(
         chatId,
         "Cuentanos sobre la mascota que buscas: nombre, tipo (perro/gato...), raza, zona o senas. " +
-        "Con cualquier dato que conozcas podemos buscar.",
+          "Con cualquier dato que conozcas podemos buscar.",
       );
-      break;
-    }
+      return;
 
-    case MENU_ENTRY_IDS.PERSON_RESCUED: {
-      // Rescatada persona: usa el flujo mark_found existente de la maquina.
-      const result = step(current, { kind: "command", command: "/rescatado" });
-      await sendReplies(chatId, result.replies, deps.transport);
-      deps.sessions.set(chatId, result.state);
-      break;
-    }
+    case MENU_ENTRY_IDS.PERSON_RESCUED:
+    case MENU_ENTRY_IDS.PET_RESCUED:
+      // Rescatado: usa el flujo mark_found (lista mis registros -> elegir -> confirmar).
+      // (PR posterior diferenciara persona/mascota; hoy comparten el flujo del dueno.)
+      await deps.runMachineCommand(chatId, "/rescatado");
+      return;
 
-    case MENU_ENTRY_IDS.PET_RESCUED: {
-      // Rescatada mascota: por ahora redirige al flujo mark_found (PR3+ lo diferenciara).
-      const result = step(current, { kind: "command", command: "/rescatado" });
-      await sendReplies(chatId, result.replies, deps.transport);
-      deps.sessions.set(chatId, result.state);
-      break;
-    }
+    case MENU_ENTRY_IDS.MEETING_POINTS:
+      // Puntos de encuentro: emite list_zones y muestra las zonas.
+      await deps.runMachineCommand(chatId, "/puntos");
+      return;
 
-    case MENU_ENTRY_IDS.MEETING_POINTS: {
-      // Puntos de encuentro: usa el flujo browse_zones existente.
-      const result = step(current, { kind: "command", command: "/puntos" });
-      await sendReplies(chatId, result.replies, deps.transport);
-      deps.sessions.set(chatId, result.state);
-      break;
-    }
+    case MENU_ENTRY_IDS.NEEDS:
+      // Necesidades: emite list_needs y muestra las necesidades por zona.
+      await deps.runMachineCommand(chatId, "/necesidades");
+      return;
 
-    case MENU_ENTRY_IDS.NEEDS: {
-      // Necesidades: usa el flujo browse_needs existente.
-      const result = step(current, { kind: "command", command: "/necesidades" });
-      await sendReplies(chatId, result.replies, deps.transport);
-      deps.sessions.set(chatId, result.state);
-      break;
-    }
+    case MENU_ENTRY_IDS.DELETE_RECORD:
+      // Borrar mi registro: lista mis registros (por canal) para elegir cual borrar.
+      await deps.runMachineCommand(chatId, "/borrar");
+      return;
 
-    case MENU_ENTRY_IDS.DELETE_RECORD: {
-      // Borrar mi registro: usa el flujo delete existente.
-      const result = step(current, { kind: "command", command: "/borrar" });
-      await sendReplies(chatId, result.replies, deps.transport);
-      deps.sessions.set(chatId, result.state);
-      break;
-    }
-
-    case MENU_ENTRY_IDS.HELP: {
-      // Ayuda: usa el flujo help existente.
-      const result = step(current, { kind: "command", command: "/ayuda" });
-      await sendReplies(chatId, result.replies, deps.transport);
-      deps.sessions.set(chatId, result.state);
-      break;
-    }
-  }
-}
-
-/** Envia en orden todas las respuestas de un paso por el transporte. */
-async function sendReplies(
-  chatId: number,
-  replies: readonly { text: string; buttons?: readonly (readonly string[])[] }[],
-  transport: TelegramTransport,
-): Promise<void> {
-  for (const r of replies) {
-    await transport.sendMessage(chatId, r.text, r.buttons);
+    case MENU_ENTRY_IDS.HELP:
+      // Ayuda: muestra el mensaje de ayuda y reofrece el menu.
+      await deps.runMachineCommand(chatId, "/ayuda");
+      return;
   }
 }

@@ -5,17 +5,18 @@ import {
   type MenuCallbackDeps,
 } from "../handlers/menu.js";
 
-// Tests TDD para el handler del menu inline del bot Telegram (Slice M).
-// Verifica que el handler despacha correctamente las entradas del menu inline
-// a las acciones correspondientes. Datos sinteticos — sin PII real.
+// Tests TDD para el handler del menu inline del bot Telegram (Slice M / Fase B).
+// Contrato:
+//  - Persona / Mascota: inician el flujo unificado (envian un prompt por el transporte).
+//  - El resto (rescatado/puntos/necesidades/borrar/ayuda): delegan en runMachineCommand,
+//    que en produccion ejecuta el comando por el mismo pipeline que el texto (con efectos).
+//  - TODO callback_query recibe answerCallbackQuery, aunque sea desconocido.
+// Datos sinteticos — sin PII real.
 
 const CHAT_ID = 12345;
 const CALLBACK_QUERY_ID = "test-callback-123";
 
-/**
- * Helper: construye un Update de Telegram simulado que contiene un callback_query.
- * El handler espera el update completo (con la clave "callback_query" en el nivel raiz).
- */
+/** Construye un Update de Telegram simulado que contiene un callback_query. */
 function makeCallbackQuery(callbackData: string): unknown {
   return {
     update_id: 1,
@@ -31,13 +32,19 @@ function makeCallbackQuery(callbackData: string): unknown {
   };
 }
 
-/** Fake transport para capturar mensajes enviados. */
+/** Fake transport para capturar mensajes enviados y ACKs de callback. */
 class FakeTransport {
   readonly sent: Array<{ chatId: number; text: string; buttons?: unknown }> = [];
+  readonly inlineSent: Array<{ chatId: number; text: string }> = [];
   answerCallbackQueryCalls: string[] = [];
 
   async sendMessage(chatId: number, text: string, buttons?: unknown): Promise<void> {
     this.sent.push({ chatId, text, buttons });
+  }
+
+  async sendInlineKeyboard(chatId: number, text: string): Promise<void> {
+    this.sent.push({ chatId, text });
+    this.inlineSent.push({ chatId, text });
   }
 
   async answerCallbackQuery(callbackQueryId: string): Promise<void> {
@@ -60,43 +67,70 @@ class FakeSessionStore {
   }
 }
 
-function makeDeps(transport: FakeTransport, sessions: FakeSessionStore): MenuCallbackDeps {
-  return {
+interface RunCall {
+  readonly chatId: number;
+  readonly command: string;
+}
+
+/** Arma deps + captura de las llamadas a runMachineCommand. */
+function makeDeps(
+  transport: FakeTransport,
+  sessions: FakeSessionStore,
+): { deps: MenuCallbackDeps; runCalls: RunCall[] } {
+  const runCalls: RunCall[] = [];
+  const deps: MenuCallbackDeps = {
     transport: transport as unknown as MenuCallbackDeps["transport"],
     sessions: sessions as unknown as MenuCallbackDeps["sessions"],
+    runMachineCommand: async (chatId: number, command: string) => {
+      runCalls.push({ chatId, command });
+    },
   };
+  return { deps, runCalls };
+}
+
+function setup(): {
+  transport: FakeTransport;
+  sessions: FakeSessionStore;
+  deps: MenuCallbackDeps;
+  runCalls: RunCall[];
+} {
+  const transport = new FakeTransport();
+  const sessions = new FakeSessionStore();
+  const { deps, runCalls } = makeDeps(transport, sessions);
+  return { transport, sessions, deps, runCalls };
 }
 
 describe("handleMenuCallbackQuery", () => {
-  it("retorna false para callbackData que no es del menu", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("retorna false para callbackData que no es del menu, pero SI acusa el callback", async () => {
+    const { transport, deps } = setup();
 
-    const result = await handleMenuCallbackQuery(
-      makeCallbackQuery("other:action"),
-      deps,
-    );
+    const result = await handleMenuCallbackQuery(makeCallbackQuery("other:action"), deps);
+
     expect(result).toBe(false);
     expect(transport.sent).toHaveLength(0);
+    // Aun asi el spinner del boton se apaga (garantia B2).
+    expect(transport.answerCallbackQueryCalls).toContain(CALLBACK_QUERY_ID);
   });
 
   it("retorna false para callbackData vacio", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+    const { deps } = setup();
+
+    const result = await handleMenuCallbackQuery(makeCallbackQuery(""), deps);
+    expect(result).toBe(false);
+  });
+
+  it("retorna false cuando el update no es un callback_query", async () => {
+    const { deps } = setup();
 
     const result = await handleMenuCallbackQuery(
-      makeCallbackQuery(""),
+      { update_id: 1, message: { chat: { id: CHAT_ID }, text: "hola" } },
       deps,
     );
     expect(result).toBe(false);
   });
 
-  it("retorna true para menu:search_register_person y envia una respuesta", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("menu:search_register_person inicia el flujo unificado de persona", async () => {
+    const { transport, deps } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}search_register_person`),
@@ -104,110 +138,96 @@ describe("handleMenuCallbackQuery", () => {
     );
     expect(result).toBe(true);
     expect(transport.sent.length).toBeGreaterThan(0);
+    expect(transport.answerCallbackQueryCalls).toContain(CALLBACK_QUERY_ID);
   });
 
   it("menu:search_register_pet inicia flujo de mascota", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+    const { transport, deps } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}search_register_pet`),
       deps,
     );
     expect(result).toBe(true);
-    expect(transport.sent.length).toBeGreaterThan(0);
-    // El mensaje debe mencionar mascota
     expect(transport.allText()).toMatch(/mascota/i);
   });
 
-  it("menu:meeting_points inicia el flujo de puntos de encuentro", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("menu:meeting_points ejecuta /puntos por la maquina", async () => {
+    const { deps, runCalls } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}meeting_points`),
       deps,
     );
     expect(result).toBe(true);
+    expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/puntos" }]);
   });
 
-  it("menu:needs inicia el flujo de necesidades", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("menu:needs ejecuta /necesidades por la maquina", async () => {
+    const { deps, runCalls } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}needs`),
       deps,
     );
     expect(result).toBe(true);
+    expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/necesidades" }]);
   });
 
-  it("menu:delete_record inicia el flujo de borrar registro", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("menu:delete_record ejecuta /borrar por la maquina", async () => {
+    const { deps, runCalls } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}delete_record`),
       deps,
     );
     expect(result).toBe(true);
+    expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/borrar" }]);
   });
 
-  it("menu:help envia el mensaje de ayuda", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("menu:help ejecuta /ayuda por la maquina", async () => {
+    const { deps, runCalls } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}help`),
       deps,
     );
     expect(result).toBe(true);
-    expect(transport.sent.length).toBeGreaterThan(0);
+    expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/ayuda" }]);
   });
 
-  it("menu:person_rescued y menu:pet_rescued retornan true", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
-
+  it("menu:person_rescued y menu:pet_rescued ejecutan /rescatado", async () => {
+    const s1 = setup();
     const r1 = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}person_rescued`),
-      deps,
+      s1.deps,
     );
     expect(r1).toBe(true);
+    expect(s1.runCalls).toEqual([{ chatId: CHAT_ID, command: "/rescatado" }]);
 
-    const transport2 = new FakeTransport();
-    const sessions2 = new FakeSessionStore();
-    const deps2 = makeDeps(transport2, sessions2);
+    const s2 = setup();
     const r2 = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}pet_rescued`),
-      deps2,
+      s2.deps,
     );
     expect(r2).toBe(true);
+    expect(s2.runCalls).toEqual([{ chatId: CHAT_ID, command: "/rescatado" }]);
   });
 
   it("MENU_CALLBACK_PREFIX debe ser 'menu:'", () => {
     expect(MENU_CALLBACK_PREFIX).toBe("menu:");
   });
 
-  it("no expone PII en ninguna respuesta del menu", async () => {
-    const transport = new FakeTransport();
-    const sessions = new FakeSessionStore();
-    const deps = makeDeps(transport, sessions);
+  it("no expone PII en las respuestas directas del menu (persona/mascota)", async () => {
+    const { transport, deps } = setup();
 
-    for (const entry of ["search_register_person", "search_register_pet", "help", "delete_record", "needs"]) {
+    for (const entry of ["search_register_person", "search_register_pet"]) {
       await handleMenuCallbackQuery(
         makeCallbackQuery(`${MENU_CALLBACK_PREFIX}${entry}`),
         deps,
       );
     }
-    const allText = transport.allText();
-    // No debe contener numeros de telefono de 10+ digitos
-    expect(allText).not.toMatch(/\d{10,}/);
+    // No debe contener numeros de telefono de 10+ digitos.
+    expect(transport.allText()).not.toMatch(/\d{10,}/);
   });
 });

@@ -6,6 +6,7 @@ export { step } from "./machine.js";
 export {
   BUTTON,
   RESCUE,
+  WELCOME,
   menuButtons,
   confirmButtons,
   skipButtons,
