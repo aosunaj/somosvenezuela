@@ -835,6 +835,36 @@ describe("flujo buscar guiado", () => {
     expect(empty.state).toEqual({ flow: "idle" });
     expect(joinReplies(empty)).toContain("No encontramos");
   });
+
+  // FIX E (judgment-day): skipButtons() (usado en nombre/apellidos/zona/senas)
+  // SIEMPRE muestra un boton Cancelar visible, pero los reductores de esos pasos
+  // solo atendian Omitir; "Cancelar" se guardaba como si fuera el dato y el flujo
+  // avanzaba, dejando a la persona atrapada (el boton visible mentia). Esto ahora
+  // afecta TAMBIEN el camino critico de reporte "lo encontré" (reductores
+  // compartidos), asi que debe cancelar en AMBOS caminos (reencuentro y found).
+  it("'Cancelar' en el paso nombre (reencuentro, intent ausente) sale al menu", () => {
+    const started = step(initialState, text(BUTTON.buscar));
+    const cancelled = step(started.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("'Cancelar' en el paso nombre (rama ENCONTRADOR, intent 'found') sale al menu", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const asFinder = step(started.state, text("Yo lo encontré"));
+    expect(asFinder.state).toMatchObject({ flow: "search", step: "nombre", intent: "found" });
+    const cancelled = step(asFinder.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("REGRESION: un nombre normal como 'Rocio' sigue guardandose y avanzando", () => {
+    const started = step(initialState, text(BUTTON.buscar));
+    const named = step(started.state, text("Rocio"));
+    const state = named.state as Extract<ConversationState, { flow: "search" }>;
+    expect(state.step).toBe("apellidos");
+    expect(state.draft?.nombre).toBe("Rocio");
+  });
 });
 
 // ── Flujo reencuentro: el buscador elige a quien conectar ─────────────────────

@@ -873,6 +873,14 @@ function searchSetOptionalTexto(
   nextPrompt: string,
   intent: "reunion" | "found" | undefined,
 ): StepResult {
+  if (isCancel(text)) {
+    // FIX E (judgment-day): skipButtons() SIEMPRE muestra un boton Cancelar, pero
+    // este paso solo atendia Omitir; "Cancelar" se guardaba como si fuera el dato
+    // (nombre/apellidos/zona) y el flujo avanzaba, dejando a la persona atrapada.
+    // Aplica a AMBOS caminos que comparten este reductor: reencuentro (intent
+    // ausente) y "lo encontré" (intent 'found').
+    return toMenu(M.CANCELLED);
+  }
   if (isSkip(text)) {
     return advanceSearch({ ...draft, [field]: null }, nextStep, nextPrompt, intent);
   }
@@ -895,6 +903,10 @@ function searchSetEdad(
   text: string,
   intent: "reunion" | "found" | undefined,
 ): StepResult {
+  if (isCancel(text)) {
+    // FIX E (judgment-day): ver nota en searchSetOptionalTexto.
+    return toMenu(M.CANCELLED);
+  }
   if (isSkip(text)) {
     return advanceSearch({ ...draft, edad: null }, "zona", M.SEARCH_ASK_ZONA, intent);
   }
@@ -921,6 +933,10 @@ function searchSetDescripcion(
   text: string,
   intent: "reunion" | "found" | undefined,
 ): StepResult {
+  if (isCancel(text)) {
+    // FIX E (judgment-day): ver nota en searchSetOptionalTexto.
+    return toMenu(M.CANCELLED);
+  }
   let value: string | null;
   if (isSkip(text)) {
     value = null;
