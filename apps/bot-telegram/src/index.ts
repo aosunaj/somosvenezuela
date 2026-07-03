@@ -7,6 +7,7 @@ import { HttpTelegramTransport } from "./http-telegram-transport.js";
 import { HttpBackendClient } from "./http-backend-client.js";
 import { InMemorySessionStore } from "./session-store.js";
 import { ChatLock, UpdateDeduplicator } from "./update-guards.js";
+import { buildSetWebhookBody } from "./webhook-config.js";
 import { handleUpdate, type UpdateDeps } from "./handle-update.js";
 import { getUpdatesResponseSchema } from "./telegram-types.js";
 import {
@@ -132,20 +133,16 @@ const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 /**
  * Registra el webhook en Telegram apuntando a nuestra URL publica. `secret_token`
  * hace que Telegram incluya ese valor en el header de cada POST, que validamos.
- * `drop_pending_updates` descarta la cola acumulada mientras el bot estuvo caido
- * (arranque limpio). Si falla, propagamos para que el arranque avise claro.
+ * El cuerpo usa `drop_pending_updates:false` (ver buildSetWebhookBody): NO descartamos
+ * la cola, para no perder el /start que despierta al servicio dormido. Si falla,
+ * propagamos para que el arranque avise claro.
  */
 async function configureWebhook(
   token: string,
   url: string,
   secret: string | undefined,
 ): Promise<void> {
-  const body: Record<string, unknown> = {
-    url,
-    allowed_updates: ["message"],
-    drop_pending_updates: true,
-  };
-  if (secret !== undefined) body["secret_token"] = secret;
+  const body = buildSetWebhookBody(url, secret);
 
   const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/setWebhook`, {
     method: "POST",
