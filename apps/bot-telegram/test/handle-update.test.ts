@@ -829,3 +829,20 @@ describe("fotos y contenido sin texto", () => {
     expect(transport.allText()).toContain("solo puedo leer mensajes de texto");
   });
 });
+
+// Fase D (unit 8): el comando /reportar_rescatado <personId> pegado a mano queda
+// SUPERADO por el flujo guiado "pregunta primero" (rescatado -> "Yo lo encontré" ->
+// busqueda -> elegir -> confirmar). Ya no hay un manejador dedicado: la maquina lo
+// trata como cualquier comando desconocido (un solo camino de reporte, sin divergencia).
+describe("comando retirado /reportar_rescatado (superado por el flujo guiado, Fase D)", () => {
+  it("ya NO llama a reportRescatado directamente con un id pegado a mano", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/reportar_rescatado cccccccc-0000-4000-8000-000000000003");
+
+    expect(backend.reportRescatadoCalls).toHaveLength(0);
+    // Se trata como un comando desconocido (mismo camino que cualquier /comando invalido).
+    expect(transport.allText().toLowerCase()).toContain("no reconozco esa opcion");
+  });
+});
