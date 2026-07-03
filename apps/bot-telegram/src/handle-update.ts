@@ -181,6 +181,15 @@ async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void
       sentCount += 1;
       await deps.transport.sendMessage(chatId, text, buttons);
     },
+    // El menu inline TAMBIEN es una respuesta visible: cuenta para la red de seguridad.
+    sendInlineKeyboard: async (chatId, text, rows): Promise<void> => {
+      sentCount += 1;
+      await deps.transport.sendInlineKeyboard(chatId, text, rows);
+    },
+    // El ACK del callback (apagar el spinner) NO es un mensaje al usuario: NO cuenta.
+    answerCallbackQuery: async (callbackQueryId, text): Promise<void> => {
+      await deps.transport.answerCallbackQuery(callbackQueryId, text);
+    },
   };
 
   try {
