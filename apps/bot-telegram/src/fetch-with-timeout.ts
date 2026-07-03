@@ -40,3 +40,22 @@ export function fetchWithTimeout(
 ): Promise<Response> {
   return fetch(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 }
+
+/** Margen (ms) sumado al long-poll para derivar su propio timeout de red. */
+const LONG_POLL_TIMEOUT_MARGIN_MS = 10_000;
+
+/**
+ * Deriva el timeout de red para una llamada de LONG POLLING (p. ej. `getUpdates`) a
+ * partir de sus segundos de espera del lado servidor (`longPollSeconds`). DEBE ser
+ * mayor que el propio long-poll: si usaramos el timeout por defecto (pensado para
+ * llamadas cortas), cortariamos el poll legitimo en CADA ciclo en vez de solo ante
+ * un fallo real de red (conexion colgada sin respuesta de Telegram). Se calcula a
+ * partir de la constante del long-poll (nunca un numero suelto) para que ambos
+ * valores queden atados si cambia el timeout del lado servidor.
+ */
+export function resolveLongPollTimeoutMs(
+  longPollSeconds: number,
+  marginMs: number = LONG_POLL_TIMEOUT_MARGIN_MS,
+): number {
+  return longPollSeconds * 1000 + marginMs;
+}

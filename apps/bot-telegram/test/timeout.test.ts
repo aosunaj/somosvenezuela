@@ -3,6 +3,7 @@ import { BUTTON } from "core";
 import {
   DEFAULT_BACKEND_TIMEOUT_MS,
   fetchWithTimeout,
+  resolveLongPollTimeoutMs,
   resolveTimeoutMs,
 } from "../src/fetch-with-timeout.js";
 import { HttpBackendClient } from "../src/http-backend-client.js";
@@ -61,6 +62,25 @@ describe("resolveTimeoutMs", () => {
     expect(resolveTimeoutMs({ BACKEND_TIMEOUT_MS: "0" })).toBe(DEFAULT_BACKEND_TIMEOUT_MS);
     expect(resolveTimeoutMs({ BACKEND_TIMEOUT_MS: "abc" })).toBe(DEFAULT_BACKEND_TIMEOUT_MS);
     expect(resolveTimeoutMs({ BACKEND_TIMEOUT_MS: "-5" })).toBe(DEFAULT_BACKEND_TIMEOUT_MS);
+  });
+});
+
+// FIX 2 (judgment-day): el timeout de red de un long-poll (getUpdates) DEBE ser
+// mayor que el propio long-poll del lado servidor; de lo contrario cortariamos el
+// poll legitimo en cada ciclo en vez de solo ante un fallo real de red.
+describe("resolveLongPollTimeoutMs", () => {
+  it("devuelve un timeout MAYOR que el long-poll (30s del servidor)", () => {
+    const longPollSeconds = 30;
+    const timeoutMs = resolveLongPollTimeoutMs(longPollSeconds);
+    expect(timeoutMs).toBeGreaterThan(longPollSeconds * 1000);
+  });
+
+  it("suma el margen por defecto (10s) al long-poll expresado en ms", () => {
+    expect(resolveLongPollTimeoutMs(30)).toBe(40_000);
+  });
+
+  it("acepta un margen custom para otros long-polls", () => {
+    expect(resolveLongPollTimeoutMs(60, 5_000)).toBe(65_000);
   });
 });
 

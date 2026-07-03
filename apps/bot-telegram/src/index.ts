@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { loadDotenvIfPresent } from "./load-dotenv.js";
+import { fetchWithTimeout, resolveLongPollTimeoutMs } from "./fetch-with-timeout.js";
 import { HttpTelegramTransport } from "./http-telegram-transport.js";
 import { HttpBackendClient } from "./http-backend-client.js";
 import { InMemorySessionStore } from "./session-store.js";
@@ -125,6 +126,13 @@ const TELEGRAM_API_BASE = "https://api.telegram.org";
 const WEBHOOK_PATH = "/telegram/webhook";
 /** Segundos de espera del long poll en cada getUpdates (lado servidor). */
 const LONG_POLL_TIMEOUT_SECONDS = 30;
+/**
+ * Timeout de RED (cliente) para `getUpdates`. Debe ser MAYOR que el propio long-poll
+ * (arriba): si usaramos el timeout corto por defecto (pensado para llamadas breves),
+ * cortariamos el poll legitimo en cada ciclo, no solo ante un fallo real de red.
+ * Derivado de la constante del long-poll (nunca un numero suelto).
+ */
+const GET_UPDATES_TIMEOUT_MS = resolveLongPollTimeoutMs(LONG_POLL_TIMEOUT_SECONDS);
 /** Tope de tamaño del cuerpo de un POST de webhook (defensa simple ante abuso). */
 const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 
@@ -144,7 +152,7 @@ async function configureWebhook(
 ): Promise<void> {
   const body = buildSetWebhookBody(url, secret);
 
-  const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/setWebhook`, {
+  const res = await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${token}/setWebhook`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -167,7 +175,7 @@ async function configureWebhook(
 
 /** Elimina el webhook (modo local: getUpdates da 409 si hay uno activo). */
 async function deleteWebhook(token: string): Promise<void> {
-  await fetch(`${TELEGRAM_API_BASE}/bot${token}/deleteWebhook`, { method: "POST" });
+  await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${token}/deleteWebhook`, { method: "POST" });
 }
 
 /**
@@ -276,11 +284,18 @@ async function runPolling(token: string, deps: UpdateDeps): Promise<void> {
 
   for (;;) {
     try {
-      const res = await fetch(getUpdatesUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ offset, timeout: LONG_POLL_TIMEOUT_SECONDS }),
-      });
+      // OJO: el timeout de RED aqui es GET_UPDATES_TIMEOUT_MS (mayor que el long-poll
+      // del lado servidor), NUNCA el default corto: cortaria el poll legitimo en cada
+      // ciclo en vez de solo ante un fallo real de red.
+      const res = await fetchWithTimeout(
+        getUpdatesUrl,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ offset, timeout: LONG_POLL_TIMEOUT_SECONDS }),
+        },
+        GET_UPDATES_TIMEOUT_MS,
+      );
       if (!res.ok) {
         // No incluimos el cuerpo (podria reflejar la URL con token).
         throw new Error(`getUpdates fallo con estado ${res.status}`);
