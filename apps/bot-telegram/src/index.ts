@@ -10,6 +10,7 @@ import { InMemorySessionStore } from "./session-store.js";
 import { ChatLock, UpdateDeduplicator } from "./update-guards.js";
 import { buildSetWebhookBody } from "./webhook-config.js";
 import { handleUpdate, type UpdateDeps } from "./handle-update.js";
+import { createClaudeNluClient, type ClaudeNluClient } from "ai";
 import { getUpdatesResponseSchema } from "./telegram-types.js";
 import {
   DEFAULT_POLL_INTERVAL_MS,
@@ -66,6 +67,15 @@ const envSchema = z.object({
     .max(256)
     .regex(/^[A-Za-z0-9_-]+$/, "solo admite A-Za-z0-9_- (requisito de secret_token de Telegram)")
     .optional(),
+  // Fase C (IA/NLU) — TODAS OPCIONALES (fail-open). Sin ANTHROPIC_API_KEY la IA queda
+  // DESACTIVADA y el bot funciona EXACTAMENTE como hoy. La clave NUNCA se imprime.
+  ANTHROPIC_API_KEY: z.string().min(1).optional(),
+  // Modelo clasificador (por defecto lo elige el cliente de `ai`, Haiku 4.5).
+  AI_MODEL: z.string().min(1).optional(),
+  // Presupuesto por peticion en ms (timeout corto: la IA nunca cuelga el bot).
+  AI_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  // Umbral de confianza minimo para confiar en la sugerencia (0..1).
+  AI_CONFIDENCE_MIN: z.coerce.number().min(0).max(1).optional(),
 });
 
 interface Env {
@@ -78,6 +88,14 @@ interface Env {
   /** URL publica del propio bot (sin barra final). Si existe, corremos en modo webhook. */
   readonly publicUrl?: string;
   readonly webhookSecret?: string;
+  /** Clave de la API de Anthropic para la NLU. Ausente => IA desactivada (fail-open). */
+  readonly anthropicApiKey?: string;
+  /** Modelo clasificador opcional (override del default del cliente de `ai`). */
+  readonly aiModel?: string;
+  /** Presupuesto por peticion de la NLU en ms (timeout corto). */
+  readonly aiTimeoutMs?: number;
+  /** Umbral de confianza minimo (0..1) para confiar en la sugerencia. */
+  readonly aiConfidenceMin?: number;
 }
 
 function loadEnv(): Env {
@@ -116,7 +134,29 @@ function loadEnv(): Env {
     ...(parsed.data.BOT_BACKEND_SECRET !== undefined ? { botSecret: parsed.data.BOT_BACKEND_SECRET } : {}),
     ...(publicUrlRaw !== undefined ? { publicUrl: publicUrlRaw.replace(/\/+$/, "") } : {}),
     ...(parsed.data.WEBHOOK_SECRET !== undefined ? { webhookSecret: parsed.data.WEBHOOK_SECRET } : {}),
+    ...(parsed.data.ANTHROPIC_API_KEY !== undefined ? { anthropicApiKey: parsed.data.ANTHROPIC_API_KEY } : {}),
+    ...(parsed.data.AI_MODEL !== undefined ? { aiModel: parsed.data.AI_MODEL } : {}),
+    ...(parsed.data.AI_TIMEOUT_MS !== undefined ? { aiTimeoutMs: parsed.data.AI_TIMEOUT_MS } : {}),
+    ...(parsed.data.AI_CONFIDENCE_MIN !== undefined ? { aiConfidenceMin: parsed.data.AI_CONFIDENCE_MIN } : {}),
   };
+}
+
+/**
+ * Construye el cliente NLU si hay clave; si no, devuelve null (IA desactivada). La
+ * clave NUNCA se imprime; solo confirmamos el estado (activada/desactivada).
+ */
+function buildNluClient(env: Env): ClaudeNluClient | null {
+  if (env.anthropicApiKey === undefined) {
+    console.log("[bot-telegram] IA (NLU) desactivada (sin ANTHROPIC_API_KEY): flujo clasico.");
+    return null;
+  }
+  const client = createClaudeNluClient({
+    apiKey: env.anthropicApiKey,
+    ...(env.aiModel !== undefined ? { model: env.aiModel } : {}),
+    ...(env.aiTimeoutMs !== undefined ? { timeoutMs: env.aiTimeoutMs } : {}),
+  });
+  console.log("[bot-telegram] IA (NLU) activada: el bot entendera lenguaje natural.");
+  return client;
 }
 
 // ── Constantes de Telegram ────────────────────────────────────────────────────
@@ -385,6 +425,8 @@ async function main(): Promise<void> {
   const env = loadEnv();
 
   const transport = new HttpTelegramTransport(env.telegramBotToken);
+  // Fase C: cliente NLU OPCIONAL. null => IA desactivada (bot identico al de hoy).
+  const nluClient = buildNluClient(env);
   const deps: UpdateDeps = {
     transport,
     backend: new HttpBackendClient(env.backendUrl, env.botSecret),
@@ -393,6 +435,16 @@ async function main(): Promise<void> {
     // chat. Compartidas para toda la vida del proceso (como el InMemorySessionStore).
     dedup: new UpdateDeduplicator(),
     locks: new ChatLock(),
+    // La IA se inyecta SOLO si hay cliente; el timeout/umbral viajan si se configuraron.
+    ...(nluClient !== null
+      ? {
+          ai: {
+            client: nluClient,
+            ...(env.aiTimeoutMs !== undefined ? { timeoutMs: env.aiTimeoutMs } : {}),
+            ...(env.aiConfidenceMin !== undefined ? { confidenceMin: env.aiConfidenceMin } : {}),
+          },
+        }
+      : {}),
   };
 
   if (env.publicUrl !== undefined) {

@@ -57,6 +57,9 @@ importers:
 
   apps/bot-telegram:
     dependencies:
+      ai:
+        specifier: workspace:*
+        version: link:../../packages/ai
       core:
         specifier: workspace:*
         version: link:../../packages/core

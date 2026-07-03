@@ -10,6 +10,7 @@ import {
   type StepResult,
 } from "core";
 import { scanRelayContent } from "core/utils/scanRelayContent";
+import { initialUnifiedEntryState } from "core/unified-entry";
 import { sendReplies } from "./send-replies.js";
 import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
@@ -21,7 +22,11 @@ import type {
   TelegramTransport,
 } from "./ports.js";
 import { handleMenuCallbackQuery } from "./handlers/menu.js";
-import { handleUnifiedEntryUpdate } from "./handlers/unified-entry.js";
+import {
+  handleUnifiedEntryUpdate,
+  type UnifiedEntryAiDeps,
+  type UnifiedEntryHandlerDeps,
+} from "./handlers/unified-entry.js";
 import type { ChatLock, UpdateDeduplicator } from "./update-guards.js";
 
 /** Plataforma fija de este adaptador (el backend la usa para el vinculo del canal). */
@@ -58,6 +63,55 @@ export interface UpdateDeps {
   readonly dedup?: UpdateDeduplicator;
   /** A3: lock por chatId para serializar escrituras del mismo chat (opcional). */
   readonly locks?: ChatLock;
+  /**
+   * Fase C: capa de IA (NLU) OPCIONAL. Ausente o con `client: null` → la IA queda
+   * desactivada y el bot se comporta EXACTAMENTE como hoy (fail-open). Cuando hay
+   * cliente, el flujo unificado propone intencion/entidades para confirmacion humana.
+   */
+  readonly ai?: UnifiedEntryAiDeps;
+}
+
+/**
+ * Arma las deps del handler unificado a partir de las deps del orquestador. El
+ * backend se adapta a las lecturas que el handler necesita (busquedas que degradan a
+ * lista vacia; suscripcion al caso). La capa de IA se propaga si esta configurada.
+ */
+function unifiedEntryDeps(deps: UpdateDeps): UnifiedEntryHandlerDeps {
+  return {
+    transport: deps.transport,
+    sessions: deps.sessions as {
+      get(chatId: number): unknown;
+      set(chatId: number, state: unknown): void;
+    },
+    backend: {
+      searchPersonsUnified: async (query: string) => {
+        try {
+          return await deps.backend.searchPersons(query);
+        } catch {
+          return [];
+        }
+      },
+      searchPetsUnified: async (query: string) => {
+        try {
+          return await deps.backend.searchPets(query);
+        } catch {
+          return [];
+        }
+      },
+      subscribeToCase: async (_caseId: string, _domain: string) => ({ ok: true }),
+    },
+    ...(deps.ai !== undefined ? { ai: deps.ai } : {}),
+  };
+}
+
+/** True si la sesion esta en el menu/idle (no hay flujo activo). */
+function isIdleSession(state: unknown): boolean {
+  return (
+    state === undefined ||
+    (typeof state === "object" &&
+      state !== null &&
+      (state as Record<string, unknown>)["flow"] === "idle")
+  );
 }
 
 // Mensaje amable ante un fallo de busqueda (no filtra detalles internos).
@@ -396,33 +450,7 @@ async function dispatch(
 
   // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja (salvo que
   // sea un comando global de salida, que debe ir a la maquina).
-  if (
-    !isGlobalReset &&
-    (await handleUnifiedEntryUpdate(rawUpdate, {
-      transport: deps.transport,
-      sessions: deps.sessions as {
-        get(chatId: number): unknown;
-        set(chatId: number, state: unknown): void;
-      },
-      backend: {
-        searchPersonsUnified: async (query: string) => {
-          try {
-            return await deps.backend.searchPersons(query);
-          } catch {
-            return [];
-          }
-        },
-        searchPetsUnified: async (query: string) => {
-          try {
-            return await deps.backend.searchPets(query);
-          } catch {
-            return [];
-          }
-        },
-        subscribeToCase: async (_caseId: string, _domain: string) => ({ ok: true }),
-      },
-    }))
-  )
+  if (!isGlobalReset && (await handleUnifiedEntryUpdate(rawUpdate, unifiedEntryDeps(deps))))
     return;
 
   const input = toInput(content);
@@ -437,6 +465,21 @@ async function dispatch(
     if (verb === "/cancelar") {
       if (await handleCancelarRelay(chatId, channel, deps)) return;
     }
+  }
+
+  // ── COLD-START IA (Fase C, decision del owner) ────────────────────────────
+  // Si la sesion esta en idle y llega TEXTO libre (no comando) y HAY cliente IA,
+  // arrancamos el flujo unificado (que ira a `extracting`) para entender el mensaje.
+  // SIN cliente IA (o sin clave), NO se toca nada: idle + texto sigue mostrando el
+  // menu por la maquina (comportamiento EXACTO de hoy). Va tras el relay-intercept
+  // (un relay activo gana) y solo para texto libre.
+  if (
+    input.kind === "text" &&
+    deps.ai?.client != null &&
+    isIdleSession(deps.sessions.get(chatId))
+  ) {
+    deps.sessions.set(chatId, initialUnifiedEntryState("person") as unknown as ConversationState);
+    if (await handleUnifiedEntryUpdate(rawUpdate, unifiedEntryDeps(deps))) return;
   }
 
   await runConversation(chatId, input, deps);

@@ -13,6 +13,7 @@
     "lint": "echo \"[lint] bot-telegram: sin linter configurado en esta fase\" && exit 0"
   },
   "dependencies": {
+    "ai": "workspace:*",
     "core": "workspace:*",
     "zod": "^4.0.0"
   },
