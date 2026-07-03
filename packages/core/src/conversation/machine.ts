@@ -140,6 +140,29 @@ function toMenu(text: string): StepResult {
 
 // ── Entradas globales (comandos que aplican en cualquier estado) ─────────────
 
+/**
+ * Devuelve true si `command` (ya normalizado por el adaptador, p. ej. via su propio
+ * mapa de alias) es un comando GLOBAL que la maquina atiende con prioridad en
+ * cualquier estado (ver `handleGlobalCommand` y el paso 1 de `step`, mas abajo):
+ * /start, /ayuda, /cancelar, o cualquier alias de `CMD_TO_FLOW` que arranca un flujo
+ * del menu (/registrar, /buscar, /borrar, /rescatado, /puntos, /necesidades...).
+ *
+ * Exportado (aditivo) para que los adaptadores (Telegram/WhatsApp) puedan decidir si
+ * un comando debe SALIR de un flujo propio del adaptador (p. ej. `unified_entry`, que
+ * la maquina no modela) e ir SIEMPRE a `step`, en vez de tragarse como texto libre
+ * del flujo. Antes de este export, cada adaptador mantenia su propia lista corta a
+ * mano (p. ej. solo /ayuda y /cancelar), que quedaba desincronizada de `CMD_TO_FLOW`
+ * apenas se agregaba un comando nuevo aqui.
+ */
+export function isGlobalCommand(command: string): boolean {
+  return (
+    command === CMD_START ||
+    command === CMD_HELP ||
+    command === CMD_CANCEL ||
+    command in CMD_TO_FLOW
+  );
+}
+
 function handleGlobalCommand(command: string): StepResult | null {
   switch (command) {
     case CMD_START:

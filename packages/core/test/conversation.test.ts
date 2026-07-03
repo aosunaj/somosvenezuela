@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   step,
+  isGlobalCommand,
   initialState,
   BUTTON,
   type ConversationInput,
@@ -1321,5 +1322,39 @@ describe("contrato de privacidad: ninguna Reply ni Effect filtra contacto", () =
     const blob = serializeAll(withResults);
     expect(blob).not.toContain(FORBIDDEN_CONTACT_ID);
     expect(blob).not.toContain(FORBIDDEN_PHONE);
+  });
+});
+
+// FIX 2 (judgment-day): `isGlobalCommand` exportado (aditivo) para que los adaptadores
+// reconozcan TODOS los comandos que la maquina atiende con prioridad en cualquier
+// estado, sin mantener su propia lista corta desincronizada de `CMD_TO_FLOW`.
+describe("isGlobalCommand (export aditivo para adaptadores)", () => {
+  it("reconoce /start, /ayuda y /cancelar", () => {
+    expect(isGlobalCommand("/start")).toBe(true);
+    expect(isGlobalCommand("/ayuda")).toBe(true);
+    expect(isGlobalCommand("/cancelar")).toBe(true);
+  });
+
+  it("reconoce los comandos que arrancan un flujo del menu (CMD_TO_FLOW)", () => {
+    for (const cmd of [
+      "/registrar",
+      "/buscar",
+      "/mascota",
+      "/registrarmascota",
+      "/borrar",
+      "/rescatado",
+      "/rescatada",
+      "/zonas",
+      "/puntos",
+      "/necesidades",
+    ]) {
+      expect(isGlobalCommand(cmd), cmd).toBe(true);
+    }
+  });
+
+  it("devuelve false para texto libre o comandos desconocidos", () => {
+    expect(isGlobalCommand("Rocío")).toBe(false);
+    expect(isGlobalCommand("/inventado")).toBe(false);
+    expect(isGlobalCommand("")).toBe(false);
   });
 });
