@@ -289,7 +289,9 @@ export type ConversationState =
       readonly flow: "search";
       // Pasos GUIADOS (nombre -> apellidos -> edad -> zona -> descripcion), cada uno
       // salteable, espejando el registro. Tras recolectar se dispara la busqueda
-      // ('searching') y, con resultados, se ofrece conectar ('choosing'/'requesting').
+      // ('searching') y, con resultados, se ofrece conectar ('choosing'/'requesting')
+      // o, con intent 'found' (Fase D), confirmar antes de reportar
+      // ('choosing'/'confirm_found'/'reporting').
       readonly step:
         | "nombre"
         | "apellidos"
@@ -301,12 +303,33 @@ export type ConversationState =
         | "menor"
         | "searching"
         | "choosing"
-        | "requesting";
+        | "requesting"
+        // Fase D ("lo encontré"): confirma el nombre elegido antes de reportar, y
+        // espera el resultado de `report_rescatado`.
+        | "confirm_found"
+        | "reporting";
       // Datos acumulados durante la recoleccion guiada (presente en los pasos guiados).
       readonly draft?: SearchDraft;
-      // En 'choosing'/'requesting': ids PUBLICOS de las personas mostradas, en el orden
-      // en que se listaron. El buscador elige por su numero; el id NO es PII (guardrail #1).
+      // En 'choosing'/'requesting' (intent 'reunion', DEFAULT): ids PUBLICOS de las
+      // personas mostradas, en el orden en que se listaron. El buscador elige por su
+      // numero; el id NO es PII (guardrail #1).
       readonly candidates?: readonly string[];
+      /**
+       * En 'choosing' con intent 'found' (Fase D): candidatos CON NOMBRE incluido.
+       * A diferencia de `candidates` (solo ids, reencuentro), el reporte de "lo
+       * encontré" necesita el nombre para el eco de confirmacion (`confirm_found`)
+       * antes de emitir `report_rescatado`. Ausente en el flujo reunion.
+       */
+      readonly foundCandidates?: readonly { readonly id: string; readonly nombre: string }[];
+      /**
+       * Quien es, respecto a la persona, quien esta buscando: 'reunion' (DEFAULT,
+       * ausente) es el reencuentro EXISTENTE; 'found' (Fase D) es el reporte "lo
+       * encontré" que entra desde `mark_found`/'asking_role'. Ausente => 'reunion',
+       * asi el comportamiento y los tests previos del reencuentro quedan intactos.
+       */
+      readonly intent?: "reunion" | "found";
+      /** En 'confirm_found'/'reporting': la persona elegida (id + nombre para el eco). */
+      readonly chosen?: { readonly id: string; readonly nombre: string };
     }
   | {
       readonly flow: "search_pets";
@@ -329,9 +352,13 @@ export type ConversationState =
   // Reporte del dueno "apareci con vida": espeja el flujo delete (lista -> elige ->
   // confirma -> emite el efecto -> espera el resultado). El backend autoriza por
   // canal igual que el borrado. MEJORA FUTURA: distinguir encontrada_herida.
+  //
+  // Fase D ("pregunta primero"): antes de listar, 'asking_role' pregunta si quien
+  // escribe REGISTRO a la persona (dueno, rejoin-ea 'loading' sin cambios) o la
+  // ENCONTRO (buscador, sale hacia el flujo 'search' con intent 'found').
   | {
       readonly flow: "mark_found";
-      readonly step: "loading" | "choosing" | "confirm" | "marking";
+      readonly step: "asking_role" | "loading" | "choosing" | "confirm" | "marking";
       readonly persons?: readonly OwnedPerson[];
       readonly personId?: string;
       readonly nombre?: string;

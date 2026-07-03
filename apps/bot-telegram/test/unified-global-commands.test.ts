@@ -131,7 +131,9 @@ describe("FIX 2: otros comandos globales tambien salen de unified_entry (no solo
     expect(transport.sent.length).toBeGreaterThan(0);
   });
 
-  it("/rescatado sale del flujo unificado y arranca mark_found (no dispara busqueda)", async () => {
+  // Fase D "pregunta primero": /rescatado ahora pregunta el ROL antes de listar
+  // (asking_role), asi que list_my_persons ya NO se dispara de inmediato.
+  it("/rescatado sale del flujo unificado y pregunta el rol (no dispara busqueda ni lista aun)", async () => {
     const backend = new FakeBackend();
     const { deps, transport, sessions } = makeDeps(backend);
     enterUnifiedPerson(sessions);
@@ -139,8 +141,8 @@ describe("FIX 2: otros comandos globales tambien salen de unified_entry (no solo
     await handleUpdate(textUpdate("/rescatado"), deps);
 
     expect(backend.searchCalls).toHaveLength(0);
-    expect(backend.listMyPersonsCalls).toHaveLength(1);
-    expect((sessions.get(CHAT) as ConversationState).flow).not.toBe("unified_entry");
+    expect(backend.listMyPersonsCalls).toHaveLength(0);
+    expect(sessions.get(CHAT)).toEqual({ flow: "mark_found", step: "asking_role" });
     expect(transport.sent.length).toBeGreaterThan(0);
   });
 

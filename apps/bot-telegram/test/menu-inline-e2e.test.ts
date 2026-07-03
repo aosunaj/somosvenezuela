@@ -135,12 +135,15 @@ describe("menu inline M-1 end-to-end: cada boton arranca su flujo y responde", (
     expect(transport.sent.length).toBeGreaterThan(0);
   });
 
-  it("person_rescued arranca el flujo mark_found (list_my_persons)", async () => {
+  // Fase D "pregunta primero": person_rescued ahora pregunta el ROL antes de listar
+  // (asking_role); list_my_persons llega recien tras elegir "Yo lo registré".
+  it("person_rescued arranca el flujo mark_found (pregunta el rol primero)", async () => {
     const { deps, transport, backend } = makeDeps(fullBackend());
     await handleUpdate(menuTap("menu:person_rescued"), deps);
 
-    expect(backend.listMyPersonsCalls).toHaveLength(1);
+    expect(backend.listMyPersonsCalls).toHaveLength(0);
     expect(transport.sent.length).toBeGreaterThan(0);
+    expect(transport.allText().toLowerCase()).toMatch(/registraste|encontraste/);
   });
 
   // Bug corregido (Fase D): antes pet_rescued compartia el case con person_rescued y

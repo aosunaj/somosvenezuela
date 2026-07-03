@@ -233,7 +233,12 @@ function startFlow(choice: FlowChoice): StepResult {
       // codigos: emitimos el efecto y esperamos la lista (espeja browse_zones).
       return result({ flow: "delete", step: "loading" }, [], { type: "list_my_persons" });
     case "mark_found":
-      return result({ flow: "mark_found", step: "loading" }, [], { type: "list_my_persons" });
+      // Fase D ("pregunta primero"): antes de listar, preguntamos si quien escribe
+      // REGISTRO a la persona o la ENCONTRO (ver stepAskingRole, mas abajo).
+      return result(
+        { flow: "mark_found", step: "asking_role" },
+        [reply(M.ASK_ROLE_PERSON, M.roleButtons())],
+      );
     case "help":
       return result(initialState, [reply(M.HELP), M.mainMenuReply(M.WELCOME)]);
   }
@@ -639,12 +644,25 @@ type SearchState = Extract<ConversationState, { flow: "search" }>;
 
 function stepSearch(state: SearchState, input: FlowInput): StepResult {
   if (input.kind === "effect_result") {
-    // Resultado de la BUSQUEDA: muestra coincidencias y ofrece conectar (reencuentro).
+    // Resultado de la BUSQUEDA: reencuentro ofrece conectar; "lo encontré" (Fase D,
+    // intent 'found') ofrece confirmar el nombre antes de reportar.
     if (state.step === "searching" && input.result.type === "search_persons") {
       const { results } = input.result;
       if (results.length === 0) {
         // Sin coincidencias: volvemos a idle con el menu.
         return result(initialState, [reply(M.SEARCH_NO_RESULTS), M.mainMenuReply(M.WELCOME)]);
+      }
+      if (state.intent === "found") {
+        // Con coincidencias: pasamos a 'choosing' guardando {id,nombre} (necesitamos
+        // el nombre para el eco de confirmacion en 'confirm_found').
+        const foundCandidates = results.map((r) => ({ id: r.id, nombre: r.nombre }));
+        return result(
+          { flow: "search", step: "choosing", intent: "found", foundCandidates },
+          [
+            reply(M.searchResults(results)),
+            reply(M.foundPickPrompt(results.length), M.pickPersonButtons(results.length)),
+          ],
+        );
       }
       // Con coincidencias: pasamos a 'choosing' guardando los ids PUBLICOS en orden.
       // El buscador podra elegir UNO por su numero para iniciar el reencuentro.
@@ -669,6 +687,11 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
             : M.REUNION_REQUEST_FAILED;
       return result(initialState, [reply(message), M.mainMenuReply(M.WELCOME)]);
     }
+    // Resultado del REPORTE "lo encontré" (Fase D): mensaje calido segun el estado.
+    if (state.step === "reporting" && input.result.type === "report_rescatado") {
+      const message = M.reportRescatadoMessage(input.result.status);
+      return result(initialState, [reply(message), M.mainMenuReply(M.WELCOME)]);
+    }
     // Resultado inesperado para el paso actual: reofrecemos la busqueda desde el inicio.
     return result(
       { flow: "search", step: "nombre", draft: {} },
@@ -677,12 +700,15 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
   }
 
   // input.kind === 'text'
-  if (state.step === "searching" || state.step === "requesting") {
+  if (state.step === "searching" || state.step === "requesting" || state.step === "reporting") {
     // Esperando un resultado del adaptador; ignoramos texto.
     return result(state, []);
   }
 
   if (state.step === "choosing") {
+    if (state.intent === "found") {
+      return searchChoosingFound(state.foundCandidates ?? [], input.text);
+    }
     // El buscador elige a quien conectar TOCANDO el boton con su numero de la lista.
     const candidates = state.candidates ?? [];
     // Boton explicito "No, volver al inicio": unica salida sin conectar. Asi un numero
@@ -708,29 +734,136 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
     );
   }
 
+  if (state.step === "confirm_found") {
+    return searchConfirmFound(state.chosen, input.text);
+  }
+
   // Pasos GUIADOS de recoleccion: cada uno salteable (espeja el registro de persona).
   const draft = state.draft ?? {};
+  const intent = state.intent;
   const text = input.text;
   switch (state.step) {
     case "nombre":
-      return searchSetOptionalTexto(draft, text, "nombre", "apellidos", M.SEARCH_ASK_APELLIDOS);
+      return searchSetOptionalTexto(
+        draft,
+        text,
+        "nombre",
+        "apellidos",
+        M.SEARCH_ASK_APELLIDOS,
+        intent,
+      );
     case "apellidos":
-      return searchSetOptionalTexto(draft, text, "apellidos", "edad", M.SEARCH_ASK_EDAD);
+      return searchSetOptionalTexto(draft, text, "apellidos", "edad", M.SEARCH_ASK_EDAD, intent);
     case "edad":
-      return searchSetEdad(draft, text);
+      return searchSetEdad(draft, text, intent);
     case "zona":
-      return searchSetOptionalTexto(draft, text, "zona", "descripcion", M.SEARCH_ASK_DESCRIPCION);
+      return searchSetOptionalTexto(
+        draft,
+        text,
+        "zona",
+        "descripcion",
+        M.SEARCH_ASK_DESCRIPCION,
+        intent,
+      );
     case "descripcion":
-      return searchSetDescripcion(draft, text);
+      return searchSetDescripcion(draft, text, intent);
     case "menor":
-      return searchSetMenor(draft, text);
+      return searchSetMenor(draft, text, intent);
   }
+}
+
+/**
+ * Rama 'choosing' con intent 'found' (Fase D): elige a la persona encontrada de la
+ * lista TOCANDO su numero. Espeja `pickCandidate`/'choosing' del reencuentro, pero
+ * retiene {id,nombre} (necesario para el eco de 'confirm_found') y usa Cancelar en
+ * vez de "No, volver al inicio" (mismo patron que elegir de TUS registros).
+ */
+function searchChoosingFound(
+  candidates: readonly { readonly id: string; readonly nombre: string }[],
+  text: string,
+): StepResult {
+  if (isCancel(text)) {
+    return toMenu(M.CANCELLED);
+  }
+  const chosen = pickFoundCandidate(text, candidates);
+  if (chosen === null) {
+    return result(
+      { flow: "search", step: "choosing", intent: "found", foundCandidates: candidates },
+      [reply(M.FOUND_PICK_INVALID, M.pickPersonButtons(candidates.length))],
+    );
+  }
+  return result(
+    { flow: "search", step: "confirm_found", intent: "found", chosen },
+    [reply(M.foundConfirm(chosen.nombre), M.confirmButtons())],
+  );
+}
+
+/**
+ * Rama 'confirm_found' (Fase D): confirma antes de avisar a quien registro a la
+ * persona. Cancelar => menu; Confirmar => emite `report_rescatado` con SOLO el id
+ * (guardrail #1); cualquier otra respuesta re-pide el eco del nombre.
+ */
+function searchConfirmFound(
+  chosenState: { readonly id: string; readonly nombre: string } | undefined,
+  text: string,
+): StepResult {
+  const chosen = chosenState ?? { id: "", nombre: "" };
+  if (isCancel(text)) {
+    return toMenu(M.CANCELLED);
+  }
+  if (!isConfirm(text)) {
+    return result(
+      { flow: "search", step: "confirm_found", intent: "found", chosen },
+      [reply(M.foundConfirm(chosen.nombre), M.confirmButtons())],
+    );
+  }
+  return result(
+    { flow: "search", step: "reporting", intent: "found", chosen },
+    [],
+    { type: "report_rescatado", personId: chosen.id },
+  );
+}
+
+/**
+ * Resuelve la persona elegida por quien dice haberla encontrado (Fase D). Acepta un
+ * numero 1..N (1-indexado, como se muestra). Devuelve null si el texto no es un
+ * numero valido dentro del rango.
+ */
+function pickFoundCandidate(
+  text: string,
+  candidates: readonly { readonly id: string; readonly nombre: string }[],
+): { readonly id: string; readonly nombre: string } | null {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > candidates.length) return null;
+  return candidates[n - 1] ?? null;
+}
+
+/**
+ * Construye el estado 'search' para un paso guiado, preservando `intent` SOLO si
+ * viene definido (exactOptionalPropertyTypes no permite asignar `intent: undefined`
+ * explicitamente). Ausente => 'reunion' (DEFAULT), como antes de la Fase D.
+ */
+function searchStepState(
+  step: "nombre" | "apellidos" | "edad" | "zona" | "descripcion" | "menor" | "searching",
+  draft: SearchDraft,
+  intent: "reunion" | "found" | undefined,
+): ConversationState {
+  const state: {
+    flow: "search";
+    step: typeof step;
+    draft: SearchDraft;
+    intent?: "reunion" | "found";
+  } = { flow: "search", step, draft };
+  if (intent !== undefined) state.intent = intent;
+  return state;
 }
 
 /**
  * Paso de texto opcional (nombre/apellidos/zona): Omitir => null; texto no vacio => se
  * valida con el schema de persona; vacio sin omitir => re-pide el mismo paso. Avanza al
- * siguiente paso guiado de la busqueda.
+ * siguiente paso guiado de la busqueda. `intent` se propaga sin tocar (Fase D).
  */
 function searchSetOptionalTexto(
   draft: SearchDraft,
@@ -738,9 +871,10 @@ function searchSetOptionalTexto(
   field: "nombre" | "apellidos" | "zona",
   nextStep: "apellidos" | "edad" | "descripcion",
   nextPrompt: string,
+  intent: "reunion" | "found" | undefined,
 ): StepResult {
   if (isSkip(text)) {
-    return advanceSearch({ ...draft, [field]: null }, nextStep, nextPrompt);
+    return advanceSearch({ ...draft, [field]: null }, nextStep, nextPrompt, intent);
   }
   // Reusamos los schemas de persona: nombre/apellidos/zona comparten validacion de texto.
   const shape =
@@ -748,17 +882,21 @@ function searchSetOptionalTexto(
   const parsed = shape.safeParse(text);
   if (!parsed.success || parsed.data == null) {
     return result(
-      { flow: "search", step: field, draft },
+      searchStepState(field, draft, intent),
       [reply(M.SEARCH_INVALID_TEXTO, M.skipButtons())],
     );
   }
-  return advanceSearch({ ...draft, [field]: parsed.data }, nextStep, nextPrompt);
+  return advanceSearch({ ...draft, [field]: parsed.data }, nextStep, nextPrompt, intent);
 }
 
 /** Edad opcional de la busqueda: vacio/Omitir => null; numero invalido => re-pide. */
-function searchSetEdad(draft: SearchDraft, text: string): StepResult {
+function searchSetEdad(
+  draft: SearchDraft,
+  text: string,
+  intent: "reunion" | "found" | undefined,
+): StepResult {
   if (isSkip(text)) {
-    return advanceSearch({ ...draft, edad: null }, "zona", M.SEARCH_ASK_ZONA);
+    return advanceSearch({ ...draft, edad: null }, "zona", M.SEARCH_ASK_ZONA, intent);
   }
   const n = Number(text.trim());
   // Number("") es 0; exigimos que el texto sea realmente numerico.
@@ -766,11 +904,11 @@ function searchSetEdad(draft: SearchDraft, text: string): StepResult {
   const parsed = looksNumeric ? edadSchema.safeParse(n) : { success: false as const };
   if (!parsed.success) {
     return result(
-      { flow: "search", step: "edad", draft },
+      searchStepState("edad", draft, intent),
       [reply(M.SEARCH_INVALID_EDAD, M.skipButtons())],
     );
   }
-  return advanceSearch({ ...draft, edad: parsed.data }, "zona", M.SEARCH_ASK_ZONA);
+  return advanceSearch({ ...draft, edad: parsed.data }, "zona", M.SEARCH_ASK_ZONA, intent);
 }
 
 /**
@@ -778,7 +916,11 @@ function searchSetEdad(draft: SearchDraft, text: string): StepResult {
  * Tras el, si hay AL MENOS UN dato se dispara la busqueda; si todo quedo vacio, no se
  * busca con vacio: se pide amablemente al menos un dato y se reinicia la recoleccion.
  */
-function searchSetDescripcion(draft: SearchDraft, text: string): StepResult {
+function searchSetDescripcion(
+  draft: SearchDraft,
+  text: string,
+  intent: "reunion" | "found" | undefined,
+): StepResult {
   let value: string | null;
   if (isSkip(text)) {
     value = null;
@@ -786,7 +928,7 @@ function searchSetDescripcion(draft: SearchDraft, text: string): StepResult {
     const parsed = personCreateSchema.shape.descripcion.safeParse(text);
     if (!parsed.success || parsed.data == null) {
       return result(
-        { flow: "search", step: "descripcion", draft },
+        searchStepState("descripcion", draft, intent),
         [reply(M.SEARCH_INVALID_TEXTO, M.skipButtons())],
       );
     }
@@ -796,14 +938,14 @@ function searchSetDescripcion(draft: SearchDraft, text: string): StepResult {
   if (searchDraftIsEmpty(full)) {
     // Sin ningun dato no se puede buscar: re-pedimos desde el nombre (al menos un dato).
     return result(
-      { flow: "search", step: "nombre", draft: {} },
+      searchStepState("nombre", {}, intent),
       [reply(M.SEARCH_EMPTY), reply(M.SEARCH_ASK_NOMBRE, M.skipButtons())],
     );
   }
   // Avanza al paso de la pregunta de menor (R2-4a) antes de buscar.
   // No se emite el efecto aun: primero recogemos es_menor de forma explícita.
   return result(
-    { flow: "search", step: "menor", draft: full },
+    searchStepState("menor", full, intent),
     [reply(M.SEARCH_ASK_MENOR, M.menorButtons())],
   );
 }
@@ -828,24 +970,52 @@ const MENOR_NO_TOKENS: ReadonlySet<string> = new Set([
   normalizeToken("No"),
 ]);
 
+// Tokens para la pregunta de rol (Fase D, "pregunta primero"): dueno / encontrador.
+// Espeja el patron de MENOR_*_TOKENS: la etiqueta normalizada del boton + variantes
+// naturales sin acento en minuscula, para que el teclado de texto de WhatsApp
+// tambien funcione (no solo el toque del boton).
+const ROLE_OWNER_TOKENS: ReadonlySet<string> = new Set([
+  normalizeToken(M.BUTTON.roleOwner),
+  "lo registre",
+  "yo lo registre",
+  "registre",
+  "soy quien lo registro",
+  // "soy familiar" se interpreta como dueno: quien registro a un familiar
+  // desaparecido es, en la practica, quien tiene ese vinculo.
+  "soy familiar",
+]);
+
+const ROLE_FINDER_TOKENS: ReadonlySet<string> = new Set([
+  normalizeToken(M.BUTTON.roleFinder),
+  "lo encontre",
+  "yo lo encontre",
+  "encontre",
+  "lo encontre yo",
+]);
+
 /**
  * Paso EXPLÍCITO (R2-4a): recoge si la persona buscada es menor de edad.
  * Acepta Sí / No. Cualquier otra entrada re-pide. Nunca tiene default silencioso.
- * Al confirmar, emite el efecto search_persons con es_menor.
+ * Al confirmar, emite el efecto search_persons con es_menor. `intent` se propaga sin
+ * tocar (Fase D): la pregunta de menor aplica IGUAL a reencuentro y a "lo encontré".
  */
-function searchSetMenor(draft: SearchDraft, text: string): StepResult {
+function searchSetMenor(
+  draft: SearchDraft,
+  text: string,
+  intent: "reunion" | "found" | undefined,
+): StepResult {
   const token = normalizeToken(text);
   if (MENOR_SI_TOKENS.has(token)) {
     const full: SearchDraft = { ...draft, es_menor: true };
-    return result({ flow: "search", step: "searching", draft: full }, [], buildSearchEffect(full));
+    return result(searchStepState("searching", full, intent), [], buildSearchEffect(full));
   }
   if (MENOR_NO_TOKENS.has(token)) {
     const full: SearchDraft = { ...draft, es_menor: false };
-    return result({ flow: "search", step: "searching", draft: full }, [], buildSearchEffect(full));
+    return result(searchStepState("searching", full, intent), [], buildSearchEffect(full));
   }
   // Respuesta no reconocida: re-pide sin avanzar.
   return result(
-    { flow: "search", step: "menor", draft },
+    searchStepState("menor", draft, intent),
     [reply(M.SEARCH_MENOR_INVALID, M.menorButtons())],
   );
 }
@@ -890,8 +1060,9 @@ function advanceSearch(
   draft: SearchDraft,
   nextStep: "apellidos" | "edad" | "zona" | "descripcion",
   prompt: string,
+  intent: "reunion" | "found" | undefined,
 ): StepResult {
-  return result({ flow: "search", step: nextStep, draft }, [reply(prompt, M.skipButtons())]);
+  return result(searchStepState(nextStep, draft, intent), [reply(prompt, M.skipButtons())]);
 }
 
 /**
@@ -1111,6 +1282,11 @@ function stepMarkFound(state: MarkFoundState, input: FlowInput): StepResult {
 
   // input.kind === 'text'
   switch (state.step) {
+    case "asking_role":
+      // Fase D ("pregunta primero"): dueno rejoin-ea 'loading' sin cambios; buscador
+      // sale hacia la busqueda guiada con intent 'found'; lo demas RE-PIDE (sin
+      // default silencioso, espeja el paso 'menor' de busqueda).
+      return stepAskingRole(input.text);
     case "loading":
       // Esperando la lista; ignoramos texto (espeja browse_zones).
       return result(state, []);
@@ -1151,6 +1327,33 @@ function stepMarkFound(state: MarkFoundState, input: FlowInput): StepResult {
       // Esperando el effect_result; ignoramos texto.
       return result(state, []);
   }
+}
+
+/**
+ * Rama 'asking_role' de `mark_found` (Fase D, "pregunta primero"): resuelve quien es
+ * quien escribe respecto a la persona.
+ *  - DUENO ("Yo lo registré"): rejoin-ea el flujo EXISTENTE sin cambios (emite
+ *    list_my_persons, step 'loading' -> choosing -> confirm -> marking).
+ *  - ENCONTRADOR ("Yo lo encontré"): sale hacia la busqueda guiada EXISTENTE con
+ *    intent 'found' (ver stepSearch), reusando los mismos pasos que 'reunion'.
+ *  - Cualquier otra entrada: RE-PIDE sin avanzar (sin default silencioso, guardrail
+ *    de seguridad: no asumimos un rol ante una respuesta ambigua).
+ */
+function stepAskingRole(text: string): StepResult {
+  const token = normalizeToken(text);
+  if (ROLE_OWNER_TOKENS.has(token)) {
+    return result({ flow: "mark_found", step: "loading" }, [], { type: "list_my_persons" });
+  }
+  if (ROLE_FINDER_TOKENS.has(token)) {
+    return result(
+      { flow: "search", step: "nombre", draft: {}, intent: "found" },
+      [reply(M.SEARCH_ASK_NOMBRE, M.skipButtons())],
+    );
+  }
+  return result(
+    { flow: "mark_found", step: "asking_role" },
+    [reply(M.ASK_ROLE_INVALID, M.roleButtons())],
+  );
 }
 
 // ── Tokens de entrada ────────────────────────────────────────────────────────
