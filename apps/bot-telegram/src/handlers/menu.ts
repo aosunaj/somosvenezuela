@@ -16,6 +16,7 @@ import {
 } from "core/menu";
 import { initialUnifiedEntryState, type UnifiedEntryState } from "core/unified-entry";
 import type { TelegramTransport } from "../ports.js";
+import { telegramUpdateSchema, type TelegramCallbackQuery } from "../telegram-types.js";
 
 /** Prefijo de callbackData para entradas del menu inline. */
 export const MENU_CALLBACK_PREFIX = "menu:" as const;
@@ -25,10 +26,8 @@ type PersistableState = ConversationState | UnifiedEntryState;
 
 /** Dependencias inyectables del handler del menu. */
 export interface MenuCallbackDeps {
-  /** Transporte de Telegram para enviar mensajes. */
-  readonly transport: TelegramTransport & {
-    answerCallbackQuery?: (callbackQueryId: string) => Promise<void>;
-  };
+  /** Transporte de Telegram (incluye answerCallbackQuery real, parte del puerto). */
+  readonly transport: TelegramTransport;
   /** Store de sesion del bot. */
   readonly sessions: {
     get(chatId: number): PersistableState | undefined;
@@ -36,44 +35,25 @@ export interface MenuCallbackDeps {
   };
 }
 
-/** Forma del callback_query de Telegram que este handler espera. */
-interface TelegramCallbackQuery {
-  readonly id: string;
-  readonly message: { readonly chat: { readonly id: number } } | undefined;
-  readonly data: string;
-}
-
 /**
- * Analiza un update de Telegram buscando un callback_query del menu inline.
- * Devuelve null si el update no tiene la forma esperada.
+ * Analiza un update de Telegram buscando un callback_query, saneado con zod
+ * (guardrail #6). Devuelve null si el update no trae un callback_query.
  */
 function parseCallbackQuery(rawUpdate: unknown): TelegramCallbackQuery | null {
-  if (typeof rawUpdate !== "object" || rawUpdate === null) return null;
-  const cq = (rawUpdate as Record<string, unknown>)["callback_query"];
-  if (typeof cq !== "object" || cq === null) return null;
-  const id = (cq as Record<string, unknown>)["id"];
-  if (typeof id !== "string") return null;
-  const message = (cq as Record<string, unknown>)["message"];
-  const data = (cq as Record<string, unknown>)["data"];
-  if (typeof data !== "string") return null;
-  const chatId =
-    typeof message === "object" && message !== null
-      ? ((message as Record<string, unknown>)["chat"] as Record<string, unknown>)?.["id"]
-      : undefined;
-  return {
-    id,
-    message: typeof chatId === "number" ? { chat: { id: chatId } } : undefined,
-    data,
-  };
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  if (!parsed.success) return null;
+  return parsed.data.callback_query ?? null;
 }
 
 /**
  * Procesa un update de Telegram buscando un callback_query del menu inline M-1.
  *
- * Retorna true si el update era un callback_query del menu y fue manejado.
- * Retorna false si el update no era para este handler (el llamador debe seguir).
+ * GARANTIA (invariante "nunca colgado"): TODO callback_query recibe answerCallbackQuery
+ * (aunque sea desconocido), para que el icono de carga del boton nunca gire para siempre.
  *
- * No lanza: los errores del transporte se ignoran (el update ya fue procesado).
+ * Retorna true si el callback era una entrada conocida del menu y fue despachada.
+ * Retorna false si no era un callback_query, o si era uno desconocido (ya acusado): en
+ * ese caso el llamador sigue, y la red de seguridad de processUpdate envia RESCUE.
  */
 export async function handleMenuCallbackQuery(
   rawUpdate: unknown,
@@ -82,21 +62,23 @@ export async function handleMenuCallbackQuery(
   const cq = parseCallbackQuery(rawUpdate);
   if (cq === null) return false;
 
-  const { data } = cq;
-  if (!data.startsWith(MENU_CALLBACK_PREFIX)) return false;
+  // ACUSE SIEMPRE, antes de cualquier otra decision: apaga el spinner del boton aunque
+  // el callback sea de una entrada desconocida o de otra funcion futura. Best-effort.
+  try {
+    await deps.transport.answerCallbackQuery(cq.id);
+  } catch {
+    // No fatal: si Telegram no recibe el ACK, el icono de carga desaparece solo.
+  }
+
+  const data = cq.data;
+  if (data === undefined || !data.startsWith(MENU_CALLBACK_PREFIX)) return false;
 
   const entryId = resolveMenuCallbackData(data);
   if (entryId === null) return false;
 
-  const chatId = cq.message?.chat.id;
+  // chatId desde el mensaje del boton o, como fallback, desde el emisor del callback.
+  const chatId = cq.message?.chat.id ?? cq.from?.id;
   if (chatId === undefined) return false;
-
-  // Acknowledge el callback_query si el transporte lo soporta.
-  try {
-    await deps.transport.answerCallbackQuery?.(cq.id);
-  } catch {
-    // No fatal: si Telegram no recibe el ack, el icono de carga desaparece solo.
-  }
 
   // Despacha al flujo correspondiente.
   await dispatchMenuEntry(chatId, entryId, deps);

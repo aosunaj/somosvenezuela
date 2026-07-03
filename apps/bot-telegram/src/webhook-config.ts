@@ -7,8 +7,10 @@
 // cola pendiente se entrega (la idempotencia por update_id, A3, evita el doble proceso).
 
 /**
- * Arma el cuerpo de la llamada a `setWebhook`. `allowed_updates` se mantiene en
- * ["message"] (no se toca en esta fase). `secret_token` solo se incluye si hay secreto.
+ * Arma el cuerpo de la llamada a `setWebhook`. `allowed_updates` incluye ahora
+ * "callback_query": sin el, Telegram NUNCA entrega los toques de los botones INLINE
+ * del menu M-1 por webhook, y el handler del menu queda inalcanzable. `secret_token`
+ * solo se incluye si hay secreto.
  */
 export function buildSetWebhookBody(
   url: string,
@@ -16,7 +18,7 @@ export function buildSetWebhookBody(
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     url,
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "callback_query"],
     drop_pending_updates: false,
   };
   if (secret !== undefined) body["secret_token"] = secret;

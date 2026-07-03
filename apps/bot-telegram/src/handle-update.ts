@@ -233,16 +233,25 @@ async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void
 }
 
 /**
- * Devuelve el chatId cuando el update trae un mensaje real de un chat de usuario que
- * merece una respuesta de rescate; `null` para updates ignorables sin `message`
- * (edited_message, my_chat_member, channel_post...). Reusa el schema de saneo.
+ * Devuelve el chatId cuando el update trae contenido real de un chat de usuario que
+ * merece una respuesta de rescate: un `message` O un `callback_query` (toque de un
+ * boton inline del menu M-1). Para un callback usamos `message.chat.id` y, si no
+ * viene (mensaje viejo o inaccesible), caemos a `from.id`. Asi un callback que falle
+ * NUNCA deja al usuario en silencio ni con el spinner girando para siempre.
+ *
+ * Devuelve `null` para updates legitimamente ignorables sin `message` ni
+ * `callback_query` (edited_message, my_chat_member, channel_post...). Reusa el schema
+ * de saneo (guardrail #6).
  */
 function rescueChatId(rawUpdate: unknown): number | null {
   const parsed = telegramUpdateSchema.safeParse(rawUpdate);
   if (!parsed.success) return null;
-  const message = parsed.data.message;
-  if (message === undefined) return null;
-  return message.chat.id;
+  const { message, callback_query } = parsed.data;
+  if (message !== undefined) return message.chat.id;
+  if (callback_query !== undefined) {
+    return callback_query.message?.chat.id ?? callback_query.from?.id ?? null;
+  }
+  return null;
 }
 
 /**
