@@ -236,6 +236,20 @@ export interface MatchRepo {
    */
   getConfirmContext(id: string): Promise<MatchConfirmContext | null>;
   /**
+   * LECTURA INTERNA. person_ids DISTINTOS que tienen al menos un match CONFIRMADO.
+   * Lo usa el sweep de re-entrega (issue #16 WU2) para escanear SOLO candidatas reales
+   * de entrega (personas con match confirmado), no todos los mensajes pendientes: así
+   * los mensajes que aún no tienen match confirmado no saturan el barrido ni desplazan
+   * a una entrega fallida que sí debe reintentarse (protege el "nunca perder").
+   */
+  getPersonIdsWithConfirmedMatches(limit?: number): Promise<string[]>;
+  /**
+   * LECTURA INTERNA. IDs de los matches CONFIRMADOS de una persona (orden estable por
+   * antigüedad). Lo usa el sweep de re-entrega (issue #16 WU2) para reintentar entregar
+   * los mensajes "estoy vivo" pendientes a cada buscador cuya búsqueda ya fue confirmada.
+   */
+  getConfirmedMatchIdsForPerson(personId: string): Promise<string[]>;
+  /**
    * REENCUENTRO (0006). El BUSCADOR (identificado por su contacto) inicia el
    * reencuentro con una PERSONA candidata. Resuelve el match buscador<->persona, aplica
    * el GATE DE MENORES (si la persona es menor, no se conecta automaticamente) y, si
@@ -547,6 +561,50 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         channelId,
         isMinor: menor,
       };
+    },
+
+    async getPersonIdsWithConfirmedMatches(limit = 200): Promise<string[]> {
+      const { data, error } = await client
+        .from("matches")
+        .select("person_id")
+        .eq("estado_revision", "confirmado")
+        .not("person_id", "is", null)
+        .order("created_at", { ascending: true })
+        .limit(limit)
+        .returns<{ person_id: string }[]>();
+      if (error)
+        throw new DbError(
+          `No se pudieron obtener personas con matches confirmados: ${error.message}`,
+          error.code,
+        );
+      // Dedupe preservando orden: varias búsquedas pueden confirmar la MISMA persona.
+      const seen = new Set<string>();
+      const ids: string[] = [];
+      for (const row of data ?? []) {
+        if (row.person_id !== null && !seen.has(row.person_id)) {
+          seen.add(row.person_id);
+          ids.push(row.person_id);
+        }
+      }
+      return ids;
+    },
+
+    async getConfirmedMatchIdsForPerson(personId: string): Promise<string[]> {
+      const { data, error } = await client
+        .from("matches")
+        .select("id")
+        .eq("person_id", personId)
+        .eq("estado_revision", "confirmado")
+        // Orden estable: el buscador que "gana" la entrega es determinista (el match
+        // confirmado más antiguo), no un artefacto del orden de retorno de la BD.
+        .order("created_at", { ascending: true })
+        .returns<{ id: string }[]>();
+      if (error)
+        throw new DbError(
+          `No se pudieron obtener los matches confirmados de la persona: ${error.message}`,
+          error.code,
+        );
+      return (data ?? []).map((r) => r.id);
     },
 
     async requestReunion(input: RequestReunionInput): Promise<RequestReunionResult> {

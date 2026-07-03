@@ -342,3 +342,116 @@ describe("matchRepo.getConfirmContext", () => {
     expect(ctx).toBeNull();
   });
 });
+
+describe("matchRepo.getConfirmedMatchIdsForPerson (issue #16 WU2)", () => {
+  type QSpy = Array<{ method: string; arg0?: unknown; arg1?: unknown }>;
+
+  function makeConfirmedClient(rows: { id: string }[], spy: QSpy): DbClient {
+    const qb = {
+      select: (cols: unknown) => {
+        spy.push({ method: "select", arg0: cols });
+        return qb;
+      },
+      eq: (col: unknown, val: unknown) => {
+        spy.push({ method: "eq", arg0: col, arg1: val });
+        return qb;
+      },
+      order: (col: unknown, opts: unknown) => {
+        spy.push({ method: "order", arg0: col, arg1: opts });
+        return qb;
+      },
+      returns: () => Promise.resolve({ data: rows, error: null }),
+    };
+    return { from: () => qb } as unknown as DbClient;
+  }
+
+  it("filtra por person_id y estado_revision='confirmado' y devuelve solo los ids", async () => {
+    const spy: QSpy = [];
+    const client = makeConfirmedClient([{ id: MATCH_ID }], spy);
+    const repo = createMatchRepo(client);
+
+    const ids = await repo.getConfirmedMatchIdsForPerson(PERSON_ID);
+
+    expect(ids).toEqual([MATCH_ID]);
+
+    const personEq = spy.find((c) => c.method === "eq" && c.arg0 === "person_id");
+    expect(personEq?.arg1).toBe(PERSON_ID);
+
+    // SOLO confirmados: nunca 'propuesto' ni 'descartado'.
+    const estadoEq = spy.find((c) => c.method === "eq" && c.arg0 === "estado_revision");
+    expect(estadoEq?.arg1).toBe("confirmado");
+    expect(estadoEq?.arg1).not.toBe("propuesto");
+  });
+
+  it("devuelve [] cuando la persona no tiene matches confirmados", async () => {
+    const spy: QSpy = [];
+    const client = makeConfirmedClient([], spy);
+    const repo = createMatchRepo(client);
+
+    const ids = await repo.getConfirmedMatchIdsForPerson(PERSON_ID);
+
+    expect(ids).toEqual([]);
+  });
+});
+
+describe("matchRepo.getPersonIdsWithConfirmedMatches (issue #16 WU2)", () => {
+  type QSpy = Array<{ method: string; arg0?: unknown; arg1?: unknown }>;
+  const PERSON_ID_2 = "a0000000-0000-4000-8000-000000000002";
+
+  function makePersonIdsClient(rows: { person_id: string }[], spy: QSpy): DbClient {
+    const qb = {
+      select: (cols: unknown) => {
+        spy.push({ method: "select", arg0: cols });
+        return qb;
+      },
+      eq: (col: unknown, val: unknown) => {
+        spy.push({ method: "eq", arg0: col, arg1: val });
+        return qb;
+      },
+      not: (col: unknown, op: unknown) => {
+        spy.push({ method: "not", arg0: col, arg1: op });
+        return qb;
+      },
+      order: (col: unknown, opts: unknown) => {
+        spy.push({ method: "order", arg0: col, arg1: opts });
+        return qb;
+      },
+      limit: (n: unknown) => {
+        spy.push({ method: "limit", arg0: n });
+        return qb;
+      },
+      returns: () => Promise.resolve({ data: rows, error: null }),
+    };
+    return { from: () => qb } as unknown as DbClient;
+  }
+
+  it("filtra confirmados + person_id not null y DEDUPLICA personas (varias búsquedas, misma persona)", async () => {
+    const spy: QSpy = [];
+    // La misma persona aparece dos veces (dos matches confirmados distintos).
+    const client = makePersonIdsClient(
+      [{ person_id: PERSON_ID }, { person_id: PERSON_ID }, { person_id: PERSON_ID_2 }],
+      spy,
+    );
+    const repo = createMatchRepo(client);
+
+    const ids = await repo.getPersonIdsWithConfirmedMatches(200);
+
+    // Dedup preservando orden.
+    expect(ids).toEqual([PERSON_ID, PERSON_ID_2]);
+
+    const estadoEq = spy.find((c) => c.method === "eq" && c.arg0 === "estado_revision");
+    expect(estadoEq?.arg1).toBe("confirmado");
+    const notNull = spy.find((c) => c.method === "not" && c.arg0 === "person_id");
+    expect(notNull?.arg1).toBe("is");
+  });
+
+  it("devuelve [] cuando no hay matches confirmados", async () => {
+    const spy: QSpy = [];
+    const client = makePersonIdsClient([], spy);
+    const repo = createMatchRepo(client);
+
+    const ids = await repo.getPersonIdsWithConfirmedMatches();
+
+    expect(ids).toEqual([]);
+  });
+});

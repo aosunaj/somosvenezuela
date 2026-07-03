@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { publicPersonSchema } from "core";
 import type { AliveMessagesRepo, MatchRepo, NotificationRepo } from "db";
+import { deliverAliveMessage } from "../services/alive-delivery.js";
 import { timingSafeEqualString } from "../security.js";
 import { apiError } from "../errors.js";
 import { idParamsSchema } from "../schemas.js";
@@ -86,16 +87,6 @@ const confirmBodySchema = z
 /** Mensaje humano SEGURO para el buscador. NO revela datos de la otra parte. */
 const NOTIFICATION_MESSAGE =
   "Encontramos una posible coincidencia con tu busqueda. Una persona del equipo la revisara contigo. Gracias por confiar en SomosVenezuela.";
-
-/**
- * Aviso REDACTADO cuando la persona buscada es MENOR (guardrail #2 antitrata).
- * NUNCA revela la zona ni el contenido/audio del mensaje "estoy vivo": solo informa
- * que existe un mensaje y deriva a una entidad verificada, que confirma la entrega
- * de un menor. Es la variante Option B de la entrega segura para menores.
- */
-const REDACTED_MINOR_MESSAGE =
-  "Hay un mensaje relacionado con tu busqueda. Por la proteccion de las personas menores de edad, " +
-  "una entidad verificada se pondra en contacto contigo para acompanarte de forma segura. Gracias por confiar en SomosVenezuela.";
 
 /** Valida el x-service-token en tiempo constante. true si autorizado. */
 function isAuthorized(
@@ -217,25 +208,18 @@ export function registerMatchRoutes(
         },
       });
 
-      // Spec 06 Slice 2: deliver pending "estoy vivo" messages to the buscador.
+      // Spec 06 Slice 2 + issue #16: deliver pending "estoy vivo" messages to the
+      // buscador, IDEMPOTENTLY. The per-message delivery (payload building with the
+      // minors redaction + notify-first-then-mark + unique-index dedup) lives in the
+      // shared alive-delivery service, reused by the re-delivery sweep.
       //
       // GUARDRAIL #4 (la IA sugiere, los humanos confirman): delivery only here,
       // triggered by a human confirm. Never automatic.
       //
-      // GUARDRAIL #1 (privacidad): payload carries ONLY the author's self-authored
-      // content + internal ids. Never the buscador's phone or contact_id.
-      //
-      // GUARDRAIL #2 (antitrata / menores): if the searched person is a MINOR, we
-      // NEVER deliver the zona nor the message content/audio. Instead we deliver a
-      // REDACTED notice that routes the searcher to a verified entity. Option B.
-      //
-      // Best-effort: one failure MUST NOT abort others or the confirm response.
-      // Order: create notification FIRST, then markDelivered — if create fails, the
-      // message stays entregado=false. CAVEAT: this same match will NOT retry it (the
-      // race guard above runs delivery only on the FIRST confirm of THIS match).
-      // Recovery would require a future confirm of ANOTHER match for the same person,
-      // which is not guaranteed. A periodic sweep of undelivered alive_messages is a
-      // pending follow-up (see Spec 06 backlog).
+      // Best-effort: one failure MUST NOT abort others or the confirm response. If a
+      // create fails transiently, the message stays entregado=false and the periodic
+      // sweep of undelivered alive_messages retries it (no longer dependent on a
+      // future confirm of another match for the same person).
       if (ctx.personId != null) {
         const personId = ctx.personId;
         const pending = await deps.aliveMessagesRepo
@@ -250,38 +234,19 @@ export function registerMatchRoutes(
             return [];
           });
         for (const msg of pending) {
-          try {
-            // For a MINOR, redact: no zona, no content. Adults: full delivery.
-            const payload = ctx.isMinor
-              ? {
-                  mensaje: REDACTED_MINOR_MESSAGE,
-                  match_id: id,
-                  person_id: personId,
-                  alive_message_id: msg.id,
-                  redacted: true as const,
-                }
-              : {
-                  mensaje: `Mensaje de ${msg.autorNombre}${msg.zona ? ` (zona: ${msg.zona})` : ""}: ${msg.contenido}`,
-                  match_id: id,
-                  person_id: personId,
-                  alive_message_id: msg.id,
-                };
-            await deps.notificationRepo.create({
-              contact_id: buscadorContactId,
-              channel_id: ctx.channelId,
-              tipo: "mensaje_entregado",
-              prioridad: "alta",
-              payload,
-            });
-            await deps.aliveMessagesRepo.markDelivered(msg.id);
-          } catch (err: unknown) {
-            // Best-effort: leave this message pending for a future confirm, keep going.
-            // Observability: log the failure with context so it is diagnosable.
-            request.log.error(
-              { err, matchId: id, personId, aliveMessageId: msg.id },
-              "alive-messages: failed to deliver message on confirm",
-            );
-          }
+          // deliverAliveMessage NEVER throws: it is best-effort and idempotent.
+          await deliverAliveMessage(
+            deps,
+            { id: msg.id, autorNombre: msg.autorNombre, contenido: msg.contenido, zona: msg.zona },
+            {
+              buscadorContactId,
+              channelId: ctx.channelId,
+              personId,
+              isMinor: ctx.isMinor,
+              matchId: id,
+            },
+            request.log,
+          );
         }
       }
 
