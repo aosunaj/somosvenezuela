@@ -144,13 +144,18 @@ function loadEnv(): Env {
 /**
  * Construye el cliente NLU si hay clave; si no, devuelve null (IA desactivada). La
  * clave NUNCA se imprime; solo confirmamos el estado (activada/desactivada).
+ *
+ * ASYNC (FIX 1, judgment-day): `createClaudeNluClient` importa `@anthropic-ai/sdk`
+ * de forma DINAMICA (solo cuando de verdad hay clave), asi que devuelve una
+ * promesa. La esperamos aqui para que el SDK solo se cargue cuando la IA esta
+ * realmente activada.
  */
-function buildNluClient(env: Env): ClaudeNluClient | null {
+async function buildNluClient(env: Env): Promise<ClaudeNluClient | null> {
   if (env.anthropicApiKey === undefined) {
     console.log("[bot-telegram] IA (NLU) desactivada (sin ANTHROPIC_API_KEY): flujo clasico.");
     return null;
   }
-  const client = createClaudeNluClient({
+  const client = await createClaudeNluClient({
     apiKey: env.anthropicApiKey,
     ...(env.aiModel !== undefined ? { model: env.aiModel } : {}),
     ...(env.aiTimeoutMs !== undefined ? { timeoutMs: env.aiTimeoutMs } : {}),
@@ -426,7 +431,7 @@ async function main(): Promise<void> {
 
   const transport = new HttpTelegramTransport(env.telegramBotToken);
   // Fase C: cliente NLU OPCIONAL. null => IA desactivada (bot identico al de hoy).
-  const nluClient = buildNluClient(env);
+  const nluClient = await buildNluClient(env);
   const deps: UpdateDeps = {
     transport,
     backend: new HttpBackendClient(env.backendUrl, env.botSecret),

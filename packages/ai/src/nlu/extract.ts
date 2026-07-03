@@ -16,9 +16,8 @@ import {
   type NluPrompt,
 } from "./client.js";
 import { extractionSchema, type ExtractionOutcome } from "./schema.js";
+import { DEFAULT_NLU_TIMEOUT_MS } from "./constants.js";
 
-/** Short default request budget in ms (env `AI_TIMEOUT_MS` on the real client). */
-const DEFAULT_TIMEOUT_MS = 2500;
 /** Default confidence gate: below this the suggestion is not trusted. */
 const DEFAULT_CONFIDENCE_MIN = 0.6;
 
@@ -87,7 +86,7 @@ export async function extractIntent(
     return { ok: false, reason: "unavailable" };
   }
 
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_NLU_TIMEOUT_MS;
   const confidenceMin = deps.confidenceMin ?? DEFAULT_CONFIDENCE_MIN;
   const prompt: NluPrompt = buildExtractionPrompt(req.text);
   const controller = new AbortController();
