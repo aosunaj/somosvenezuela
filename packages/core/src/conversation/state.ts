@@ -76,7 +76,15 @@ export type Effect =
   // Vistas de SOLO LECTURA del mapa: no llevan query ni dato alguno; el adaptador
   // hace un GET publico al backend (paridad bot<->web). Sin contacto ni PII.
   | { readonly type: "list_zones" }
-  | { readonly type: "list_needs" };
+  | { readonly type: "list_needs" }
+  // Fase D ("pregunta primero"): el BUSCADOR reporta haber encontrado a una persona
+  // YA REGISTRADA en el sistema. Reusa el mismo POST /rescatado que antes solo
+  // aceptaba un id pegado a mano (comando retirado /reportar_rescatado); el backend
+  // valida guards (menor, fallecida, consent-race) y notifica al REGISTRANTE para que
+  // confirme. Solo transporta el id publico de la persona (guardrail #1): sin
+  // searchId, asi el backend enruta a revision humana (operator_queue) por diseno,
+  // ya que no hay una busqueda formal previa que correlacionar.
+  | { readonly type: "report_rescatado"; readonly personId: string };
 
 // ── Effect result (re-inyectado por el adaptador) ────────────────────────────
 
@@ -171,6 +179,18 @@ export type ListNeedsResult = {
   readonly needs: readonly PublicNeed[];
 };
 
+/**
+ * Resultado de `report_rescatado` (Fase D). Discrimina por `status`, espejando los
+ * estados que ya devuelve el backend en POST /rescatado. Sin dato de contacto alguno
+ * (guardrail #1): la maquina solo traduce el estado a un mensaje calido y claro.
+ */
+export type ReportRescatadoResult =
+  | { readonly type: "report_rescatado"; readonly status: "queued" }
+  | { readonly type: "report_rescatado"; readonly status: "human_review" }
+  | { readonly type: "report_rescatado"; readonly status: "consent_pending" }
+  | { readonly type: "report_rescatado"; readonly status: "operator_queue" }
+  | { readonly type: "report_rescatado"; readonly status: "failed" };
+
 /** Union de todos los resultados que el adaptador puede re-inyectar. */
 export type EffectResult =
   | CreatePersonResult
@@ -182,7 +202,8 @@ export type EffectResult =
   | RequestReunionResult
   | ListMyPersonsResult
   | ListZonesResult
-  | ListNeedsResult;
+  | ListNeedsResult
+  | ReportRescatadoResult;
 
 // ── Input ────────────────────────────────────────────────────────────────────
 
