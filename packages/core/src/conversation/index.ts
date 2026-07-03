@@ -7,6 +7,7 @@ export {
   BUTTON,
   RESCUE,
   WELCOME,
+  HELP,
   menuButtons,
   confirmButtons,
   skipButtons,

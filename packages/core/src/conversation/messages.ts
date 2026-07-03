@@ -93,6 +93,8 @@ export const HELP =
   "- Ver los puntos de encuentro y las zonas.\n" +
   "- Ver las necesidades de cada zona.\n" +
   "- Marcar como encontrada con vida a una persona que registraste.\n" +
+  "- Avisar que encontraste a alguien que registro otra persona: entra a " +
+  "\"Marcar como encontrada\" y elige \"Yo lo encontré\".\n" +
   "- Borrar un registro que hayas creado.\n\n" +
   "En cualquier momento puedes escribir /cancelar para volver al inicio.";
 

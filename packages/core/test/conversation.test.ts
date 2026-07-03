@@ -14,6 +14,7 @@ import {
   type PublicZone,
   type StepResult,
   roleButtons,
+  HELP,
 } from "../src/index.js";
 
 // Pruebas de la maquina de conversacion compartida (T2.1).
@@ -167,6 +168,15 @@ describe("menu / idle", () => {
     const res = step(initialState, cmd("/ayuda"));
     expect(res.state).toEqual({ flow: "idle" });
     expect(joinReplies(res)).toContain("Registrar");
+  });
+
+  // FIX D (judgment-day): la ayuda no mencionaba que se puede reportar haber
+  // encontrado a alguien que OTRA persona registro (rama ENCONTRADOR, Fase D).
+  // Sin esta linea, nadie descubria la opcion salvo tocando "Marcar como
+  // encontrada" y viendo la pregunta de rol por casualidad.
+  it("HELP menciona la capacidad de reportar a alguien que otro registro", () => {
+    expect(HELP.toLowerCase()).toContain("encontr");
+    expect(HELP.toLowerCase()).toContain("otra persona");
   });
 
   it("texto libre en idle reofrece el menu", () => {
