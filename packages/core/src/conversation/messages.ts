@@ -86,6 +86,14 @@ export const CANCELLED = "Listo, volvimos al inicio. ¿En que te ayudamos?";
 export const UNKNOWN_COMMAND =
   "No reconozco esa opcion. Elige una del menu o escribe /ayuda.";
 
+/**
+ * Mensaje de ULTIMO RECURSO del adaptador. Se envia solo cuando un update trae
+ * contenido real de un chat de usuario pero, tras procesarlo, no se emitio NINGUNA
+ * respuesta. Evita dejar a la persona colgada sin reaccion (nadie se queda atras).
+ */
+export const RESCUE =
+  "Perdon, no te entendimos. Escribe /start para empezar de nuevo.";
+
 // ── Registro de persona ──────────────────────────────────────────────────────
 
 export const REGISTER_ASK_NOMBRE =

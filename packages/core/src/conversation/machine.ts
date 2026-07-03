@@ -252,6 +252,11 @@ export function step(state: ConversationState, input: ConversationInput): StepRe
       return stepDelete(state, input);
     case "mark_found":
       return stepMarkFound(state, input);
+    default:
+      // Red de seguridad: un `flow` que la maquina no modela (estado ajeno
+      // deserializado, p. ej. `unified_entry`) NO puede devolver `undefined` y dejar
+      // al adaptador sin respuesta (usuario colgado). Volvemos al menu de forma segura.
+      return toMenu(M.WELCOME);
   }
 }
 

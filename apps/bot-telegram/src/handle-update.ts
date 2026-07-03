@@ -1,6 +1,7 @@
 import {
   initialState,
   step,
+  RESCUE,
   type ConversationInput,
   type ConversationState,
   type Effect,
@@ -124,10 +125,54 @@ const RELAY_REVEAL_FAILED =
   "No pudimos procesar tu solicitud ahora mismo. Por favor, intentalo de nuevo en un momento.";
 
 /**
+ * Punto de entrada del adaptador. Envuelve el despacho con una RED DE SEGURIDAD final:
+ * si el update trae contenido real de un chat de usuario y, tras procesarlo, NO se
+ * emitio ninguna respuesta, envia un mensaje de rescate para no dejar a la persona
+ * colgada. Los updates legitimamente ignorables (sin `message`: edited_message,
+ * my_chat_member, channel_post...) no disparan el rescate.
+ */
+export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
+  // Contamos las respuestas emitidas envolviendo el transporte. Todos los caminos de
+  // `dispatch` (y sus sub-handlers) envian por esta instancia, asi que el contador es fiable.
+  let sentCount = 0;
+  const countingTransport: TelegramTransport = {
+    sendMessage: async (
+      chatId: number,
+      text: string,
+      buttons?: readonly (readonly string[])[],
+    ): Promise<void> => {
+      sentCount += 1;
+      await deps.transport.sendMessage(chatId, text, buttons);
+    },
+  };
+
+  await dispatch(rawUpdate, { ...deps, transport: countingTransport });
+
+  if (sentCount > 0) return;
+  const chatId = rescueChatId(rawUpdate);
+  if (chatId !== null) {
+    await deps.transport.sendMessage(chatId, RESCUE);
+  }
+}
+
+/**
+ * Devuelve el chatId cuando el update trae un mensaje real de un chat de usuario que
+ * merece una respuesta de rescate; `null` para updates ignorables sin `message`
+ * (edited_message, my_chat_member, channel_post...). Reusa el schema de saneo.
+ */
+function rescueChatId(rawUpdate: unknown): number | null {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  if (!parsed.success) return null;
+  const message = parsed.data.message;
+  if (message === undefined) return null;
+  return message.chat.id;
+}
+
+/**
  * Procesa un update crudo de Telegram de principio a fin. No lanza ante updates
  * raros (los ignora) ni ante fallos del backend (responde un mensaje amable).
  */
-export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
+async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
   // 0) Menu inline (callback_query): intercept ANTES de parsear mensaje.
   //    handleMenuCallbackQuery retorna true si lo manejo; false si no aplica.
   //

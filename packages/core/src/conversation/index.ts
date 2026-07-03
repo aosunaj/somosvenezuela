@@ -5,6 +5,7 @@ export * from "./state.js";
 export { step } from "./machine.js";
 export {
   BUTTON,
+  RESCUE,
   menuButtons,
   confirmButtons,
   skipButtons,
