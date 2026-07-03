@@ -34,14 +34,35 @@ export interface SentMessage {
   readonly buttons?: readonly (readonly string[])[];
 }
 
+/** Opciones de `FakeTransport` para simular fallos de red del transporte real. */
+export interface FakeTransportOptions {
+  /**
+   * Si esta definido, `sendMessage` LANZA (en vez de entregar) exactamente en la
+   * llamada numero `throwOnCall` (1-indexada). Simula un `sendMessage` real que
+   * revienta a mitad del flujo (timeout de `fetchWithTimeout` o `!res.ok` de
+   * Telegram), para probar la red de seguridad de `processUpdate`.
+   */
+  readonly throwOnCall?: number;
+}
+
 export class FakeTransport implements TelegramTransport {
   readonly sent: SentMessage[] = [];
+  #callCount = 0;
+  readonly #opts: FakeTransportOptions;
+
+  constructor(opts: FakeTransportOptions = {}) {
+    this.#opts = opts;
+  }
 
   async sendMessage(
     chatId: number,
     text: string,
     buttons?: readonly (readonly string[])[],
   ): Promise<void> {
+    this.#callCount += 1;
+    if (this.#opts.throwOnCall === this.#callCount) {
+      throw new Error("fallo de red (sintetico): sendMessage no entrego el mensaje");
+    }
     this.sent.push(buttons === undefined ? { chatId, text } : { chatId, text, buttons });
   }
 

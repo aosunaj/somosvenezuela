@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { BUTTON, RESCUE, type ConversationState } from "core";
 import { handleUpdate, type UpdateDeps } from "../src/handle-update.js";
 import { InMemorySessionStore } from "../src/session-store.js";
+import { UpdateDeduplicator } from "../src/update-guards.js";
 import { FakeBackend, FakeTransport, textUpdate } from "./fakes.js";
 
 // A2b — Red de seguridad global del adaptador: si un update trae contenido real de un
@@ -78,5 +79,68 @@ describe("red de seguridad: siempre hay respuesta", () => {
       m.buttons?.some((row) => row.includes(BUTTON.registrar)),
     );
     expect(withButtons).toBe(true);
+  });
+});
+
+// FIX 1 (judgment-day): la red de seguridad ahora tambien atrapa una excepcion NO
+// manejada dentro de `dispatch` (p. ej. un `sendMessage` que lanza por timeout o por
+// `!res.ok` de Telegram). Antes de este fix, esa excepcion escapaba de `handleUpdate`
+// y la persona no recibia NADA: ni la respuesta normal ni RESCUE.
+describe("red de seguridad: excepcion no atrapada durante el envio", () => {
+  it("si sendMessage lanza a mitad del flujo, el usuario recibe RESCUE de todos modos", async () => {
+    const backend = new FakeBackend();
+    // El estado ya esta listo para confirmar el registro: al llegar "Confirmar", la
+    // maquina emite el efecto create_person y, al completarse, produce UNA respuesta
+    // final (registerDone). Hacemos que ESA llamada de sendMessage (la primera de
+    // este update, ya que el paso de confirmacion no emite respuesta previa) lance.
+    const confirming: ConversationState = {
+      flow: "register",
+      step: "confirm",
+      draft: { nombre: "Persona Sintetica" },
+    };
+    const transport = new FakeTransport({ throwOnCall: 1 });
+    const sessions = new InMemorySessionStore();
+    sessions.set(CHAT, confirming);
+    const deps: UpdateDeps = { transport, backend, sessions };
+
+    await handleUpdate(textUpdate(CHAT, BUTTON.confirmar, 1), deps);
+
+    // El efecto de escritura SI corrio (create_person llego a ejecutarse: el fallo
+    // fue al ENVIAR la confirmacion, no al guardar).
+    expect(backend.registerCalls).toHaveLength(1);
+    // Pero como el envio de esa respuesta lanzo, la persona recibe RESCUE en su lugar
+    // (segunda llamada de sendMessage, que ya no lanza) en vez de quedar en silencio.
+    expect(transport.sent).toHaveLength(1);
+    expect(transport.sent[0]?.text).toBe(RESCUE);
+    expect(transport.sent[0]?.chatId).toBe(CHAT);
+  });
+
+  it("NUNCA doble efecto: un reintento con el MISMO update_id no vuelve a crear el registro", async () => {
+    const backend = new FakeBackend();
+    const confirming: ConversationState = {
+      flow: "register",
+      step: "confirm",
+      draft: { nombre: "Persona Sintetica" },
+    };
+    // Solo la PRIMERA llamada de sendMessage lanza; en el reintento con el mismo
+    // update_id el dedup descarta el update ANTES de llegar a `dispatch`, asi que
+    // sendMessage ni siquiera se invoca de nuevo.
+    const transport = new FakeTransport({ throwOnCall: 1 });
+    const sessions = new InMemorySessionStore();
+    sessions.set(CHAT, confirming);
+    const dedup = new UpdateDeduplicator();
+    const deps: UpdateDeps = { transport, backend, sessions, dedup };
+
+    const update = textUpdate(CHAT, BUTTON.confirmar, 42);
+
+    // 1er intento: la excepcion escapa de dispatch, se atrapa, y se envia RESCUE.
+    await handleUpdate(update, deps);
+    expect(backend.registerCalls).toHaveLength(1);
+
+    // Telegram, al no saber si el 200 llego (o un reintento manual con el MISMO
+    // update_id), reenvia el MISMO update. La invariante innegociable: el efecto de
+    // escritura NUNCA se reejecuta para un update ya procesado.
+    await handleUpdate(update, deps);
+    expect(backend.registerCalls).toHaveLength(1);
   });
 });

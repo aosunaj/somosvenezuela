@@ -183,7 +183,38 @@ async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void
     },
   };
 
-  await dispatch(rawUpdate, { ...deps, transport: countingTransport });
+  try {
+    await dispatch(rawUpdate, { ...deps, transport: countingTransport });
+  } catch (error) {
+    // RED DE SEGURIDAD FINAL: si `dispatch` (o cualquier `sendMessage` que dispare
+    // dentro, p. ej. por un timeout de `fetchWithTimeout` o un `!res.ok` de la API de
+    // Telegram) lanza sin haber sido atrapado en un nivel mas interno, NO dejamos a
+    // la persona en silencio absoluto. Solo registramos (sin PII) e intentamos, best
+    // effort, enviar RESCUE.
+    //
+    // TRADE-OFF DELIBERADO (invariante innegociable): NO reejecutamos el efecto que
+    // pudo haber quedado a mitad de camino, ni desmarcamos el `update_id` del dedup
+    // ni liberamos el lock del chat antes de tiempo: reintentar automaticamente aqui
+    // arriesgaria una escritura DOBLE (doble registro), que en una plataforma de
+    // busqueda de personas es peor que pedirle a la persona que reintente. Si el
+    // fallo ocurrio ANTES de cualquier escritura, la persona recibe RESCUE en vez de
+    // un reintento automatico: es aceptable, y nunca peor que el silencio total que
+    // habia antes de este fix.
+    console.error(
+      "[bot-telegram] Fallo no atrapado procesando un update; se intenta enviar RESCUE.",
+      String(error),
+    );
+    const chatId = rescueChatId(rawUpdate);
+    if (chatId !== null) {
+      try {
+        await deps.transport.sendMessage(chatId, RESCUE);
+      } catch {
+        // Best-effort: si tambien falla el envio de rescate, no hay mas margen aqui;
+        // el error original ya quedo registrado arriba.
+      }
+    }
+    return;
+  }
 
   if (sentCount > 0) return;
   const chatId = rescueChatId(rawUpdate);
