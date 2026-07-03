@@ -6,6 +6,7 @@ import { loadDotenvIfPresent } from "./load-dotenv.js";
 import { HttpTelegramTransport } from "./http-telegram-transport.js";
 import { HttpBackendClient } from "./http-backend-client.js";
 import { InMemorySessionStore } from "./session-store.js";
+import { ChatLock, UpdateDeduplicator } from "./update-guards.js";
 import { handleUpdate, type UpdateDeps } from "./handle-update.js";
 import { getUpdatesResponseSchema } from "./telegram-types.js";
 import {
@@ -376,6 +377,10 @@ async function main(): Promise<void> {
     transport,
     backend: new HttpBackendClient(env.backendUrl, env.botSecret),
     sessions: new InMemorySessionStore(),
+    // A3 — guardas de robustez (un solo proceso): idempotencia por update_id y lock por
+    // chat. Compartidas para toda la vida del proceso (como el InMemorySessionStore).
+    dedup: new UpdateDeduplicator(),
+    locks: new ChatLock(),
   };
 
   if (env.publicUrl !== undefined) {

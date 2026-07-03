@@ -21,6 +21,7 @@ import type {
 } from "./ports.js";
 import { handleMenuCallbackQuery } from "./handlers/menu.js";
 import { handleUnifiedEntryUpdate } from "./handlers/unified-entry.js";
+import type { ChatLock, UpdateDeduplicator } from "./update-guards.js";
 
 /** Plataforma fija de este adaptador (el backend la usa para el vinculo del canal). */
 const PLATAFORMA = "telegram" as const;
@@ -49,6 +50,13 @@ export interface UpdateDeps {
   readonly transport: TelegramTransport;
   readonly backend: BackendClient;
   readonly sessions: SessionStore;
+  /**
+   * A3: dedup por update_id (opcional; se inyecta en produccion). Ausente => sin
+   * filtrado (comportamiento previo), util para tests que no lo ejercitan.
+   */
+  readonly dedup?: UpdateDeduplicator;
+  /** A3: lock por chatId para serializar escrituras del mismo chat (opcional). */
+  readonly locks?: ChatLock;
 }
 
 // Mensaje amable ante un fallo de busqueda (no filtra detalles internos).
@@ -125,13 +133,42 @@ const RELAY_REVEAL_FAILED =
   "No pudimos procesar tu solicitud ahora mismo. Por favor, intentalo de nuevo en un momento.";
 
 /**
- * Punto de entrada del adaptador. Envuelve el despacho con una RED DE SEGURIDAD final:
- * si el update trae contenido real de un chat de usuario y, tras procesarlo, NO se
- * emitio ninguna respuesta, envia un mensaje de rescate para no dejar a la persona
- * colgada. Los updates legitimamente ignorables (sin `message`: edited_message,
- * my_chat_member, channel_post...) no disparan el rescate.
+ * Punto de entrada del adaptador. Aplica dos guardas de robustez (A3) ANTES de procesar:
+ *  1. Idempotencia por update_id: descarta reintentos del mismo update (sin reprocesar
+ *     efectos). El chequeo es SINCRONO para ser seguro ante reintentos concurrentes de
+ *     Telegram tras un cold start.
+ *  2. Lock por chatId: serializa el procesamiento del mismo chat para que un doble-tap de
+ *     "Confirmar" no dispare dos escrituras (doble create).
+ * Ambas guardas son opcionales: si no se inyectan (tests), el comportamiento es el previo.
  */
 export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
+  const updateId = extractUpdateId(rawUpdate);
+  if (deps.dedup !== undefined && updateId !== null && !deps.dedup.markIfNew(updateId)) {
+    // Update ya procesado (reintento de Telegram): se descarta sin reprocesar efectos.
+    return;
+  }
+
+  const chatId = rescueChatId(rawUpdate);
+  if (deps.locks !== undefined && chatId !== null) {
+    await deps.locks.run(chatId, () => processUpdate(rawUpdate, deps));
+    return;
+  }
+  await processUpdate(rawUpdate, deps);
+}
+
+/** Extrae el `update_id` de cualquier update saneado (para la dedup). */
+function extractUpdateId(rawUpdate: unknown): number | null {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  return parsed.success ? parsed.data.update_id : null;
+}
+
+/**
+ * Procesa un update envolviendo el despacho con una RED DE SEGURIDAD final: si el update
+ * trae contenido real de un chat de usuario y, tras procesarlo, NO se emitio ninguna
+ * respuesta, envia un mensaje de rescate para no dejar a la persona colgada. Los updates
+ * legitimamente ignorables (sin `message`) no disparan el rescate.
+ */
+async function processUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
   // Contamos las respuestas emitidas envolviendo el transporte. Todos los caminos de
   // `dispatch` (y sus sub-handlers) envian por esta instancia, asi que el contador es fiable.
   let sentCount = 0;
