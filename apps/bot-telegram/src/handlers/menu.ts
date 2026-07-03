@@ -21,6 +21,17 @@ import { telegramUpdateSchema, type TelegramCallbackQuery } from "../telegram-ty
 /** Prefijo de callbackData para entradas del menu inline. */
 export const MENU_CALLBACK_PREFIX = "menu:" as const;
 
+/**
+ * Aviso "proximamente" para "Mascota rescatada" (Fase D). Aun no existe paridad de
+ * mascota (repos/rutas/esquemas: ver PetRepo, sin markFound/listByContact). Bug
+ * corregido: antes este boton compartia el case con PERSON_RESCUED y despachaba
+ * /rescatado, marcando por error a una PERSONA cuando se tocaba "Mascota rescatada".
+ * Ahora responde este aviso y NUNCA toca datos de persona alguna.
+ */
+const PET_RESCUED_SOON =
+  "Muy pronto vas a poder marcar aqui a una mascota como encontrada. " +
+  "Por ahora, si necesitas avisarnos, escribe /ayuda.";
+
 /** Tipo de estado que el handler puede persistir en el session store. */
 type PersistableState = ConversationState | UnifiedEntryState;
 
@@ -146,10 +157,15 @@ async function dispatchMenuEntry(
       return;
 
     case MENU_ENTRY_IDS.PERSON_RESCUED:
-    case MENU_ENTRY_IDS.PET_RESCUED:
-      // Rescatado: usa el flujo mark_found (lista mis registros -> elegir -> confirmar).
-      // (PR posterior diferenciara persona/mascota; hoy comparten el flujo del dueno.)
+      // Rescatado: usa el flujo mark_found (pregunta primero -> lista mis registros
+      // -> elegir -> confirmar), por el MISMO pipeline que el texto.
       await deps.runMachineCommand(chatId, "/rescatado");
+      return;
+
+    case MENU_ENTRY_IDS.PET_RESCUED:
+      // Aun no hay paridad de mascota: avisamos "proximamente" SIN tocar la maquina
+      // de persona (bug corregido, ver PET_RESCUED_SOON arriba).
+      await deps.transport.sendMessage(chatId, PET_RESCUED_SOON);
       return;
 
     case MENU_ENTRY_IDS.MEETING_POINTS:

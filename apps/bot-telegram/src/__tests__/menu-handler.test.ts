@@ -196,22 +196,30 @@ describe("handleMenuCallbackQuery", () => {
     expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/ayuda" }]);
   });
 
-  it("menu:person_rescued y menu:pet_rescued ejecutan /rescatado", async () => {
-    const s1 = setup();
-    const r1 = await handleMenuCallbackQuery(
-      makeCallbackQuery(`${MENU_CALLBACK_PREFIX}person_rescued`),
-      s1.deps,
-    );
-    expect(r1).toBe(true);
-    expect(s1.runCalls).toEqual([{ chatId: CHAT_ID, command: "/rescatado" }]);
+  it("menu:person_rescued ejecuta /rescatado por la maquina", async () => {
+    const { deps, runCalls } = setup();
 
-    const s2 = setup();
-    const r2 = await handleMenuCallbackQuery(
-      makeCallbackQuery(`${MENU_CALLBACK_PREFIX}pet_rescued`),
-      s2.deps,
+    const result = await handleMenuCallbackQuery(
+      makeCallbackQuery(`${MENU_CALLBACK_PREFIX}person_rescued`),
+      deps,
     );
-    expect(r2).toBe(true);
-    expect(s2.runCalls).toEqual([{ chatId: CHAT_ID, command: "/rescatado" }]);
+    expect(result).toBe(true);
+    expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/rescatado" }]);
+  });
+
+  // Bug corregido (Fase D): antes PET_RESCUED compartia el case con PERSON_RESCUED y
+  // despachaba /rescatado, marcando una PERSONA cuando el usuario tocaba "Mascota
+  // rescatada". Ahora responde un aviso "proximamente" y NUNCA toca datos de persona.
+  it("menu:pet_rescued responde 'proximamente' y NUNCA ejecuta /rescatado", async () => {
+    const { transport, deps, runCalls } = setup();
+
+    const result = await handleMenuCallbackQuery(
+      makeCallbackQuery(`${MENU_CALLBACK_PREFIX}pet_rescued`),
+      deps,
+    );
+    expect(result).toBe(true);
+    expect(runCalls).toEqual([]);
+    expect(transport.allText().toLowerCase()).toMatch(/pronto|proximamente/);
   });
 
   it("MENU_CALLBACK_PREFIX debe ser 'menu:'", () => {

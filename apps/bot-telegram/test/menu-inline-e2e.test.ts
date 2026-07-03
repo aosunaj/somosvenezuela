@@ -143,14 +143,17 @@ describe("menu inline M-1 end-to-end: cada boton arranca su flujo y responde", (
     expect(transport.sent.length).toBeGreaterThan(0);
   });
 
-  // Extra (judgment-day): antes solo lo cubria el loop generico de ALL_ENTRIES; se
-  // agrega una asercion dedicada (espeja person_rescued) para pet_rescued.
-  it("pet_rescued arranca el flujo mark_found (list_my_persons)", async () => {
+  // Bug corregido (Fase D): antes pet_rescued compartia el case con person_rescued y
+  // marcaba una PERSONA por error. Ahora responde "proximamente" y NUNCA toca
+  // datos de persona alguna (ni list_my_persons ni mark_found).
+  it("pet_rescued responde 'proximamente' y NO toca registros de persona", async () => {
     const { deps, transport, backend } = makeDeps(fullBackend());
     await handleUpdate(menuTap("menu:pet_rescued"), deps);
 
-    expect(backend.listMyPersonsCalls).toHaveLength(1);
+    expect(backend.listMyPersonsCalls).toHaveLength(0);
+    expect(backend.markFoundCalls).toHaveLength(0);
     expect(transport.sent.length).toBeGreaterThan(0);
+    expect(transport.allText().toLowerCase()).toMatch(/pronto|proximamente/);
   });
 
   it("help muestra el mensaje de ayuda", async () => {
