@@ -352,11 +352,20 @@ function resolveProposalDomain(
 
 /**
  * Arma la query de busqueda a partir de las entidades propuestas (nombre +
- * descripcion + zona). Si la IA no extrajo ninguna, cae al texto crudo del usuario
- * para no buscar en vacio.
+ * descripcion + zona; para mascotas TAMBIEN tipo + raza — extra de judgment-day:
+ * antes se perdian, y son datos estructurados clave para encontrar una mascota).
+ * Si la IA no extrajo ninguna, cae al texto crudo del usuario para no buscar en vacio.
  */
-function buildQueryFromEntities(entities: AiProposalEntities, rawText: string): string {
-  const parts = [entities.nombre, entities.descripcion, entities.zona].filter(
+function buildQueryFromEntities(
+  entities: AiProposalEntities,
+  rawText: string,
+  domain: UnifiedEntryDomain,
+): string {
+  const fields =
+    domain === "pet"
+      ? [entities.nombre, entities.tipo, entities.raza, entities.descripcion, entities.zona]
+      : [entities.nombre, entities.descripcion, entities.zona];
+  const parts = fields.filter(
     (part): part is string => typeof part === "string" && part.trim().length > 0,
   );
   const query = parts.join(" ").trim();
@@ -557,8 +566,9 @@ function stepAiConfirming(
       };
     }
 
-    // intencion buscar: query a partir de las entidades (nombre + descripcion + zona).
-    const query = buildQueryFromEntities(proposal.entidades, rawText);
+    // intencion buscar: query a partir de las entidades (nombre + descripcion + zona;
+    // tipo + raza tambien si es mascota).
+    const query = buildQueryFromEntities(proposal.entidades, rawText, domain);
     return {
       state: toSearchingState(domain, state.draft),
       replies: [],
