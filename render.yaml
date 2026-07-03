@@ -102,3 +102,17 @@ services:
       # adivine la URL podria inyectar updates falsos). Secreto.
       - key: WEBHOOK_SECRET
         sync: false
+      # Fase C (IA/NLU) — OPCIONAL/opt-in (fail-open): sin ANTHROPIC_API_KEY la IA
+      # queda DESACTIVADA y el bot funciona EXACTAMENTE igual que sin ella. Secreto:
+      # nunca se imprime. Placeholders documentales, SIN valores reales.
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      # Modelo clasificador (opcional; por defecto lo elige el cliente de `ai`, Haiku 4.5).
+      - key: AI_MODEL
+        sync: false
+      # Presupuesto por peticion en ms (timeout corto: la IA nunca cuelga el bot).
+      - key: AI_TIMEOUT_MS
+        sync: false
+      # Umbral de confianza minimo (0..1) para confiar en la sugerencia de la IA.
+      - key: AI_CONFIDENCE_MIN
+        sync: false
