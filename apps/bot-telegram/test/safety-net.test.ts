@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BUTTON, RESCUE, type ConversationState } from "core";
+import { menuInlineButtons } from "core/menu";
 import { handleUpdate, type UpdateDeps } from "../src/handle-update.js";
 import { InMemorySessionStore } from "../src/session-store.js";
 import { UpdateDeduplicator } from "../src/update-guards.js";
@@ -73,12 +74,11 @@ describe("red de seguridad: siempre hay respuesta", () => {
 
     expect(transport.sent.length).toBeGreaterThan(0);
     expect(transport.allText()).not.toContain(RESCUE);
-    // El menu de bienvenida respondio (flujo normal), con su teclado de botones.
+    // El menu de bienvenida respondio (flujo normal), ahora como teclado INLINE
+    // unificado M-1 (no el reply keyboard viejo con opciones separadas).
     expect(transport.allText()).toContain("Elige una opcion");
-    const withButtons = transport.sent.some((m) =>
-      m.buttons?.some((row) => row.includes(BUTTON.registrar)),
-    );
-    expect(withButtons).toBe(true);
+    expect(transport.inlineSent).toHaveLength(1);
+    expect(transport.inlineSent[0]?.rows).toEqual(menuInlineButtons());
   });
 });
 

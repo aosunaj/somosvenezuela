@@ -3,16 +3,14 @@ import {
   isGlobalCommand,
   step,
   RESCUE,
-  WELCOME,
   type ConversationInput,
   type ConversationState,
   type Effect,
   type EffectResult,
-  type Reply,
   type StepResult,
 } from "core";
-import { menuInlineButtons } from "core/menu";
 import { scanRelayContent } from "core/utils/scanRelayContent";
+import { sendReplies } from "./send-replies.js";
 import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
   BackendClient,
@@ -373,15 +371,6 @@ async function dispatch(
     return;
   }
 
-  // /start: emite el MENU INLINE M-1 (Fase B) y vuelve la sesion a idle. Se atiende ANTES
-  // que el handler unificado para que /start SIEMPRE saque a la persona de cualquier flujo
-  // (incluido unified_entry) y le muestre el menu, en vez de tragarse como texto de busqueda.
-  if (globalCommand(content) === "/start") {
-    await sendMainMenu(chatId, deps.transport);
-    deps.sessions.set(chatId, initialState);
-    return;
-  }
-
   // REENCUENTRO: /conectar | /rechazar del REGISTRANTE se atienden ANTES de la maquina
   // (comandos globales, sin estado de sesion). Si lo manejamos aqui, terminamos.
   if (await handleReunionConsent(chatId, content, deps)) return;
@@ -395,13 +384,14 @@ async function dispatch(
   // cuando AMBAS partes lo pidieron (guardrail #1: el telefono nunca viaja hasta entonces).
   if (await handleCompartirContacto(chatId, content, deps)) return;
 
-  // FIX 2 (judgment-day): TODO comando global reconocido por la maquina de `core` (no
-  // solo /ayuda y /cancelar: tambien /borrar, /rescatado, /puntos, /necesidades... via
-  // `isGlobalCommand`, que espeja `CMD_TO_FLOW`) debe llegar SIEMPRE a la maquina para
-  // SALIR de cualquier flujo, aunque la sesion este en unified_entry. Antes de este fix,
-  // la lista local (`GLOBAL_RESET_COMMANDS`) solo tenia /ayuda y /cancelar: cualquier
+  // FIX 2 (judgment-day): TODO comando global reconocido por la maquina de `core`
+  // (/start, /ayuda, /cancelar y tambien /borrar, /rescatado, /puntos, /necesidades...
+  // via `isGlobalCommand`, que espeja `CMD_TO_FLOW`) debe llegar SIEMPRE a la maquina
+  // para SALIR de cualquier flujo, aunque la sesion este en unified_entry. Antes de este
+  // fix, la lista local (`GLOBAL_RESET_COMMANDS`) solo tenia /ayuda y /cancelar: cualquier
   // OTRO comando global se tragaba como texto de busqueda dentro de unified_entry en vez
-  // de sacar a la persona del flujo. (/start ya se atendio arriba con el menu inline.)
+  // de sacar a la persona del flujo. `/start` sale por aqui igual que el resto: la maquina
+  // responde `toMenu(WELCOME)`, que el adaptador emite como el menu inline unificado.
   const isGlobalReset = isGlobalCommand(globalCommand(content));
 
   // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja (salvo que
@@ -581,16 +571,6 @@ function globalCommand(content: string): string {
   const verb = parseCommandVerb(content);
   if (verb === "") return "";
   return COMMANDS[verb] ?? verb;
-}
-
-/**
- * Envia el MENU PRINCIPAL M-1 como teclado INLINE (Fase B): el saludo de bienvenida
- * (`WELCOME`) mas los 8 botones inline de `menuInlineButtons()` (callback_data "menu:*").
- * Los flujos internos (registrar/buscar/confirmar) siguen usando el reply keyboard de la
- * maquina; solo el menu principal usa botones inline (un toque -> callback_query).
- */
-async function sendMainMenu(chatId: number, transport: TelegramTransport): Promise<void> {
-  await transport.sendInlineKeyboard(chatId, WELCOME, menuInlineButtons());
 }
 
 // ── Reunion consent (commands /conectar | /rechazar) ─────────────────────────
@@ -891,17 +871,6 @@ async function executeEffect(
         return { type: "request_reunion", status: "failed" };
       }
     }
-  }
-}
-
-/** Envia en orden todas las respuestas de un paso por el transporte. */
-async function sendReplies(
-  chatId: number,
-  replies: readonly Reply[],
-  transport: TelegramTransport,
-): Promise<void> {
-  for (const r of replies) {
-    await transport.sendMessage(chatId, r.text, r.buttons);
   }
 }
 

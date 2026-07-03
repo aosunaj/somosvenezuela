@@ -12,12 +12,24 @@ import {
 const CHAT_ID = 42000;
 const SYNTH_CASE_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
-/** Fake transport que captura mensajes enviados. */
+/** Fake transport que captura mensajes enviados (texto y menu inline). */
 class FakeTransport {
   readonly sent: Array<{ chatId: number; text: string; buttons?: unknown }> = [];
+  /** Envios con teclado inline (el menu principal M-1 sale por aqui). */
+  readonly inlineSent: Array<{ chatId: number; text: string; rows: unknown }> = [];
 
   async sendMessage(chatId: number, text: string, buttons?: unknown): Promise<void> {
     this.sent.push({ chatId, text, buttons });
+  }
+
+  async sendInlineKeyboard(chatId: number, text: string, rows: unknown): Promise<void> {
+    // El menu inline TAMBIEN es un mensaje visible: lo reflejamos en `sent` para allText().
+    this.sent.push({ chatId, text });
+    this.inlineSent.push({ chatId, text, rows });
+  }
+
+  async answerCallbackQuery(_callbackQueryId: string, _text?: string): Promise<void> {
+    // El ACK no es un mensaje al usuario: no cuenta como envio.
   }
 
   allText(): string {

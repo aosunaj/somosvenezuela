@@ -17,6 +17,7 @@ import {
   type SearchCandidate,
 } from "core/unified-entry";
 import type { TelegramTransport } from "../ports.js";
+import { sendReplies } from "../send-replies.js";
 
 // ── Tipos del handler ─────────────────────────────────────────────────────────
 
@@ -111,10 +112,8 @@ export async function handleUnifiedEntryUpdate(
   // Persiste el nuevo estado.
   deps.sessions.set(chatId, nextState);
 
-  // Envia las replies previas al efecto.
-  for (const r of replies) {
-    await deps.transport.sendMessage(chatId, r.text, r.buttons);
-  }
+  // Envia las replies previas al efecto (el menu principal sale como inline via marcador).
+  await sendReplies(chatId, replies, deps.transport);
 
   // ── Paso 2: ejecucion del efecto (si lo hay) ──────────────────────────────
   if (effect === undefined) return true;
@@ -141,9 +140,7 @@ export async function handleUnifiedEntryUpdate(
           result: { type: "search_result", results: [] },
         });
         deps.sessions.set(chatId, errorResult.state);
-        for (const r of errorResult.replies) {
-          await deps.transport.sendMessage(chatId, r.text, r.buttons);
-        }
+        await sendReplies(chatId, errorResult.replies, deps.transport);
       }
       return true;
     }
@@ -157,9 +154,7 @@ export async function handleUnifiedEntryUpdate(
       { kind: "effect_result", result: { type: "search_result", results } },
     );
     deps.sessions.set(chatId, afterSearch);
-    for (const r of searchReplies) {
-      await deps.transport.sendMessage(chatId, r.text, r.buttons);
-    }
+    await sendReplies(chatId, searchReplies, deps.transport);
     return true;
   }
 
@@ -182,9 +177,7 @@ export async function handleUnifiedEntryUpdate(
       { kind: "effect_result", result: { type: "subscribe_to_case", ok } },
     );
     deps.sessions.set(chatId, afterSubscribe);
-    for (const r of subReplies) {
-      await deps.transport.sendMessage(chatId, r.text, r.buttons);
-    }
+    await sendReplies(chatId, subReplies, deps.transport);
     return true;
   }
 
