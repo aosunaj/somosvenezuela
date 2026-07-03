@@ -41,3 +41,38 @@ describe("prompt NLU — redaccion de telefonos (guardrail #1)", () => {
     expect(redactPhones(clean)).toBe(clean);
   });
 });
+
+// FIX 2 (judgment-day, CRITICAL): `redactPhones` reutilizaba el `PHONE_REGEX` de
+// core, que NO cubre estos formatos venezolanos comunes — verificados en produccion
+// como una fuga real de telefono hacia Claude (un tercero). Datos SINTETICOS.
+describe("redactPhones — formatos venezolanos que el PHONE_REGEX de core NO cubria (FIX 2)", () => {
+  it.each([
+    ["con parentesis y guion", "(0412) 123-4567"],
+    ["cuatro grupos con guiones", "0412-123-45-67"],
+    ["cuatro grupos con espacios", "0412 123 45 67"],
+    ["embebido en una frase", "mi wsp es 0412 123 45 67"],
+    ["con prefijo internacional", "+58 412 555 1234"],
+    ["contiguo sin separadores", "04121234567"],
+  ])("redacta: %s (%s)", (_label, phoneText) => {
+    const redacted = redactPhones(phoneText);
+    expect(redacted).not.toContain("412");
+    expect(redacted).toContain("[teléfono omitido]");
+  });
+
+  it("NO redacta una edad suelta ('47')", () => {
+    const text = "47";
+    expect(redactPhones(text)).toBe(text);
+  });
+
+  it("NO redacta una edad mencionada en una frase ('tengo 47 años')", () => {
+    const text = "tengo 47 años";
+    expect(redactPhones(text)).toBe(text);
+  });
+
+  it("redacta el telefono embebido en una frase y conserva el resto del texto", () => {
+    const redacted = redactPhones("mi wsp es 0412 123 45 67, gracias");
+    expect(redacted).not.toContain("412");
+    expect(redacted).toContain("mi wsp es");
+    expect(redacted).toContain("gracias");
+  });
+});

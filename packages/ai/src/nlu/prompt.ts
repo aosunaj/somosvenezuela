@@ -1,29 +1,68 @@
 // Builds the extractor prompt. PURE and testable (no SDK, no network).
 //
 // GUARDRAIL #1: phone numbers are REDACTED from the user text BEFORE it is put
-// into the prompt, so a contact number never travels to Claude. We reuse the
-// shared phone pattern from `core` (single source of truth) rather than
-// re-inventing a regex here.
-
-// `PHONE_REGEX` is the same conservative pattern used by the relay intercept and
-// guardrails:scan. It has no global flag; we build a global copy for `.replace`.
-import { PHONE_REGEX } from "core/utils/scanRelayContent";
+// into the prompt, so a contact number never travels to Claude (a THIRD PARTY).
+//
+// FIX 2 (judgment-day, CRITICAL): this redaction has its OWN regex, deliberately
+// NOT shared with `core`'s `PHONE_REGEX` (used by the relay intercept / guardrails
+// scan), because that pattern has a DIFFERENT semantics (a narrower, Venezuela-
+// specific shape) and misses common real-world formats — verified to leak
+// straight through to Claude: "(0412) 123-4567", "0412-123-45-67" (4 groups),
+// "0412 123 45 67", "mi wsp es 0412 123 45 67". Sending a message to Claude is
+// sending it to a THIRD PARTY, so the rule here is: SOBRE-REDACTAR (over-redact).
+// Any sequence that LOOKS like a plausible phone number — 7 or more digits in
+// total, however they are grouped/separated — gets redacted. We deliberately do
+// NOT redact ages or other short numbers (2-4 digits): those carry no PII risk
+// and the owner explicitly asked to leave them untouched.
 import type { NluPrompt } from "./client.js";
 
-// Global variant of the shared pattern so `String.replace` redacts EVERY phone,
-// not just the first. Reuses `PHONE_REGEX.source` — no divergent regex.
-const PHONE_REDACTION = new RegExp(PHONE_REGEX.source, "g");
+/**
+ * Broad candidate detector for phone-like spans. Matches one or more digit
+ * groups of 1-4 digits (the granularity of every common phone-formatting
+ * convention: area code, exchange, line), optionally prefixed with `+` or
+ * wrapped in parentheses, joined by common separators (space, dot, hyphen) OR
+ * by NOTHING at all (so a fully-contiguous number like "04121234567" is also
+ * captured, chunked internally into groups of up to 4 digits).
+ *
+ * OVER-INCLUSIVE ON PURPOSE: a bare age like "47" also matches this shape (it
+ * is, after all, 1-4 digits) — but `redactPhones` below only redacts a match
+ * when it clears `PHONE_MIN_DIGITS`, so short numbers are never touched.
+ */
+const PHONE_CANDIDATE_REGEX = /\+?\(?\d{1,4}\)?(?:[\s.\-]*\(?\d{1,4}\)?)*/g;
+
+/**
+ * Minimum total digit count (separators excluded) for a candidate span to be
+ * treated as a plausible phone number and redacted. 7 digits covers every
+ * Venezuelan format seen in practice (0412-XXXXXXX and friends, +58 xxx xxx
+ * xxxx) while explicitly excluding ages and other short numbers (2-4 digits),
+ * which must NOT be redacted (over-redacting those would gut the extraction).
+ *
+ * KNOWN TRADE-OFF (accepted, mirrors `scanRelayContent`'s own conservative
+ * design): a long non-phone digit sequence (e.g. a written-out date) could
+ * also clear this threshold and get redacted. False positives here are a
+ * privacy-safe outcome; a missed phone number reaching a third party (Claude)
+ * is not — guardrail #1 always resolves ties toward blocking, never leaking.
+ */
+const PHONE_MIN_DIGITS = 7;
 
 /** Placeholder left in place of any redacted phone number. */
 const REDACTION_PLACEHOLDER = "[teléfono omitido]";
 
+/** Counts only the digit characters in `text` (separators do not count). */
+function countDigits(text: string): number {
+  return (text.match(/\d/g) ?? []).length;
+}
+
 /**
- * Replaces every phone-like sequence in `text` with a neutral marker. Reuses the
- * core detection pattern; conservative by design (guardrail #1: block, never
- * leak). Text without phones is returned unchanged.
+ * Replaces every phone-like sequence in `text` with a neutral marker.
+ * Conservative by design (guardrail #1: over-redact rather than leak a
+ * contact number to Claude, a third party). Text without a plausible phone
+ * number (or containing only short numbers, like ages) is returned unchanged.
  */
 export function redactPhones(text: string): string {
-  return text.replace(PHONE_REDACTION, REDACTION_PLACEHOLDER);
+  return text.replace(PHONE_CANDIDATE_REGEX, (match) =>
+    countDigits(match) >= PHONE_MIN_DIGITS ? REDACTION_PLACEHOLDER : match,
+  );
 }
 
 // System instruction: pins the JSON contract and the closed enums. Kept in
