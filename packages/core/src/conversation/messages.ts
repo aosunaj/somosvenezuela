@@ -607,9 +607,9 @@ export const ASK_ROLE_PERSON =
 export const ASK_ROLE_INVALID =
   "Por favor, elige una opción: ¿tú la registraste, o tú la encontraste?";
 
-/** Teclado de la pregunta de rol: quien registró / quien encontró. */
+/** Teclado de la pregunta de rol: quien registró / quien encontró, con salida. */
 export function roleButtons(): string[][] {
-  return [[BUTTON.roleOwner], [BUTTON.roleFinder]];
+  return [[BUTTON.roleOwner], [BUTTON.roleFinder], [BUTTON.cancelar]];
 }
 
 // ── Rescatado — rama ENCONTRADOR ("lo encontré", Fase D) ────────────────────

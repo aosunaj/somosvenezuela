@@ -1344,6 +1344,12 @@ function stepMarkFound(state: MarkFoundState, input: FlowInput): StepResult {
  *    de seguridad: no asumimos un rol ante una respuesta ambigua).
  */
 function stepAskingRole(text: string): StepResult {
+  if (isCancel(text)) {
+    // Salida explicita (FIX B, judgment-day): asking_role no tenia escape salvo el
+    // comando /cancelar a mano. roleButtons() ahora muestra Cancelar; lo atendemos
+    // igual que el resto de los pasos (toMenu, sin emitir efecto).
+    return toMenu(M.CANCELLED);
+  }
   const token = normalizeToken(text);
   if (ROLE_OWNER_TOKENS.has(token)) {
     return result({ flow: "mark_found", step: "loading" }, [], { type: "list_my_persons" });

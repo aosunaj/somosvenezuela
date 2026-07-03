@@ -13,6 +13,7 @@ import {
   type PublicPet,
   type PublicZone,
   type StepResult,
+  roleButtons,
 } from "../src/index.js";
 
 // Pruebas de la maquina de conversacion compartida (T2.1).
@@ -1227,6 +1228,22 @@ describe("flujo rescatado — pregunta primero (asking_role)", () => {
     expect(invalid.state).toEqual({ flow: "mark_found", step: "asking_role" });
     expect(invalid.effect).toBeUndefined();
     expect(joinReplies(invalid).length).toBeGreaterThan(0);
+  });
+
+  // FIX B (judgment-day): asking_role no tenia escape con Cancelar. roleButtons()
+  // solo mostraba las dos opciones de rol (a diferencia de confirmButtons()/
+  // skipButtons(), que siempre incluyen Cancelar); tocar/escribir "Cancelar" caia
+  // en el re-pedido generico, dejando a la persona atrapada salvo que supiera
+  // escribir el comando /cancelar a mano.
+  it("el teclado de asking_role incluye la fila Cancelar", () => {
+    expect(roleButtons()).toContainEqual([BUTTON.cancelar]);
+  });
+
+  it("'Cancelar' en asking_role sale al menu (no queda atrapado en el loop)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const cancelled = step(started.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
   });
 
   // FIX A (judgment-day): "soy familiar" es AMBIGUO — un familiar puede ser quien
