@@ -1200,7 +1200,7 @@ describe("flujo rescatado — pregunta primero (asking_role)", () => {
     expect(roleChosen.effect).toBeUndefined();
   });
 
-  it.each(["lo registre", "registre", "soy familiar"])(
+  it.each(["Yo lo registré", "lo registre", "yo lo registre", "registre"])(
     "acepta la variante natural DUENO '%s' (sin acento, minuscula)",
     (variant) => {
       const started = step(initialState, text(BUTTON.rescatado));
@@ -1227,6 +1227,26 @@ describe("flujo rescatado — pregunta primero (asking_role)", () => {
     expect(invalid.state).toEqual({ flow: "mark_found", step: "asking_role" });
     expect(invalid.effect).toBeUndefined();
     expect(joinReplies(invalid).length).toBeGreaterThan(0);
+  });
+
+  // FIX A (judgment-day): "soy familiar" es AMBIGUO — un familiar puede ser quien
+  // registro a la persona desaparecida, o quien la ENCONTRO sin haber registrado a
+  // nadie. Tratarlo como DUENO desviaba a un buscador legitimo a un callejon sin
+  // salida (list_my_persons vacio -> "no encontramos registros tuyos"). Debe
+  // RE-PEDIR, igual que cualquier otra entrada no reconocida.
+  it("'soy familiar' es AMBIGUO: RE-PIDE sin avanzar (no asume dueno)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const ambiguous = step(started.state, text("soy familiar"));
+    expect(ambiguous.state).toEqual({ flow: "mark_found", step: "asking_role" });
+    expect(ambiguous.effect).toBeUndefined();
+    expect(ambiguous.effect).not.toMatchObject({ type: "list_my_persons" });
+  });
+
+  it("'familiar' (solo) tambien es AMBIGUO: RE-PIDE sin avanzar", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const ambiguous = step(started.state, text("familiar"));
+    expect(ambiguous.state).toEqual({ flow: "mark_found", step: "asking_role" });
+    expect(ambiguous.effect).toBeUndefined();
   });
 });
 

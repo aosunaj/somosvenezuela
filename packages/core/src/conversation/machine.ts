@@ -980,10 +980,14 @@ const ROLE_OWNER_TOKENS: ReadonlySet<string> = new Set([
   "yo lo registre",
   "registre",
   "soy quien lo registro",
-  // "soy familiar" se interpreta como dueno: quien registro a un familiar
-  // desaparecido es, en la practica, quien tiene ese vinculo.
-  "soy familiar",
 ]);
+// NOTA (judgment-day FIX A): "soy familiar" / "familiar" NO son tokens de dueno.
+// Un familiar puede ser quien registro a la persona desaparecida, o quien la
+// ENCONTRO sin haber registrado a nadie: es AMBIGUO. Tratarlo como dueno desviaba
+// a un buscador legitimo a un callejon sin salida (list_my_persons vacio ->
+// "no encontramos registros tuyos", sin ofrecerle nunca la rama encontrador).
+// Debe caer en el re-pedido de `stepAskingRole` (guardrail: sin default
+// silencioso ante una respuesta ambigua).
 
 const ROLE_FINDER_TOKENS: ReadonlySet<string> = new Set([
   normalizeToken(M.BUTTON.roleFinder),
