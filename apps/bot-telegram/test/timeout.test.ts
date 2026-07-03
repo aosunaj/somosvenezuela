@@ -50,6 +50,13 @@ async function withFetch(
 }
 
 describe("resolveTimeoutMs", () => {
+  // FIX 3 (judgment-day): el cold start REAL del backend (plan gratuito, render.yaml)
+  // tarda cerca de un minuto. Con 12s de default, la primera llamada tras dormir el
+  // servicio siempre fallaba antes de que el backend alcanzara a responder.
+  it("el valor por defecto es 30s (suficiente margen para el cold start real)", () => {
+    expect(DEFAULT_BACKEND_TIMEOUT_MS).toBe(30_000);
+  });
+
   it("usa el valor por defecto cuando BACKEND_TIMEOUT_MS no esta definido", () => {
     expect(resolveTimeoutMs({})).toBe(DEFAULT_BACKEND_TIMEOUT_MS);
   });

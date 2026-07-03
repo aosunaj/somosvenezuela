@@ -12,8 +12,11 @@ import process from "node:process";
 // el llamador (executeEffect / los handlers) ya lo traduce a ok:false / null y el
 // usuario recibe el mensaje de "no se pudo, intenta de nuevo". Nunca queda colgado.
 
+// FIX 3 (judgment-day): el cold start REAL del backend en el plan gratuito de Render
+// tarda cerca de un minuto (ver render.yaml). Con 12s de timeout, la primera llamada
+// tras dormir el servicio siempre fallaba antes de que el backend llegara a responder.
 /** Timeout por defecto (ms) si `BACKEND_TIMEOUT_MS` no esta configurado. */
-export const DEFAULT_BACKEND_TIMEOUT_MS = 12_000;
+export const DEFAULT_BACKEND_TIMEOUT_MS = 30_000;
 
 /**
  * Resuelve el timeout de red desde el entorno. Lee `BACKEND_TIMEOUT_MS`; si falta o

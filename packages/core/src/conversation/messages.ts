@@ -138,8 +138,12 @@ export function registerDone(id?: string): string {
   );
 }
 
+// FIX 3 (judgment-day): el cold start real del backend (plan gratuito) puede tardar
+// cerca de un minuto. La copy avisa, sin tecnicismos, que puede ser cuestion de
+// esperar un momento y reintentar, para no sonar a un fallo definitivo.
 export const REGISTER_FAILED =
-  "No pudimos guardar el registro ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos guardar el registro ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /** Muestra "(sin dato)" cuando un campo opcional quedo vacio. */
 function orDash(value: string | null | undefined): string {
@@ -191,7 +195,8 @@ export const REGISTER_PET_EMPTY =
   "Cuentanos su nombre, tipo, raza o zona.";
 
 export const REGISTER_PET_FAILED =
-  "No pudimos guardar la mascota ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos guardar la mascota ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /**
  * Mensaje final del registro de mascota. Como en personas, si el backend devolvio
@@ -266,7 +271,8 @@ export const SEARCH_NO_RESULTS =
   "No encontramos coincidencias por ahora. El registro sigue creciendo: vuelve a intentarlo mas tarde.";
 
 export const SEARCH_FAILED =
-  "No pudimos completar la busqueda ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos completar la busqueda ahora mismo. Es posible que el sistema recien " +
+  "este arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /**
  * Formatea los resultados de busqueda para mostrarlos al usuario.
@@ -358,7 +364,8 @@ export const REUNION_MINOR_BLOCKED =
  * quien es (guardrail #1): un mensaje neutro y amable.
  */
 export const REUNION_REQUEST_FAILED =
-  "No pudimos iniciar la conexion ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos iniciar la conexion ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Busqueda de mascotas ─────────────────────────────────────────────────────
 
@@ -372,7 +379,8 @@ export const SEARCH_PET_NO_RESULTS =
   "No encontramos mascotas que coincidan por ahora. El registro sigue creciendo: vuelve a intentarlo mas tarde.";
 
 export const SEARCH_PET_FAILED =
-  "No pudimos completar la busqueda ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos completar la busqueda ahora mismo. Es posible que el sistema recien " +
+  "este arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /**
  * Formatea los resultados de busqueda de mascotas para mostrarlos al usuario.
@@ -516,7 +524,8 @@ export const DELETE_DONE =
   "Registro borrado. Si necesitas algo mas, aqui estamos.";
 
 export const DELETE_FAILED =
-  "No pudimos borrar el registro ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos borrar el registro ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Rescatado (el dueno marca su registro como encontrado con vida) ──────────
 
@@ -549,7 +558,8 @@ export const MARK_FOUND_DONE =
   "Marcado como encontrado con vida. Gracias por avisar: nadie se queda atras.";
 
 export const MARK_FOUND_FAILED =
-  "No pudimos marcar el registro ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos marcar el registro ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Búsqueda — pregunta de menor (R2-4a) ────────────────────────────────────
 //
