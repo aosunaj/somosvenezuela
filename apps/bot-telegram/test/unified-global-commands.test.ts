@@ -1,0 +1,85 @@
+import { describe, expect, it } from "vitest";
+import { initialState, type ConversationState } from "core";
+import { initialUnifiedEntryState } from "core/unified-entry";
+import { handleUpdate, type UpdateDeps } from "../src/handle-update.js";
+import { InMemorySessionStore } from "../src/session-store.js";
+import { FakeBackend, FakeTransport } from "./fakes.js";
+
+// Tests [RED -> GREEN] de B4: dentro del flujo unificado (unified_entry),
+//   1. un comando global de salida (/cancelar) DEBE llegar a la maquina y sacar a la
+//      persona del flujo — no puede tragarse como texto de busqueda.
+//   2. una foto con descripcion al pie (caption) NO debe perder el dato: se consume como
+//      texto del flujo (paridad text/caption).
+// Datos sinteticos — sin PII real.
+
+const CHAT = 3131;
+
+function makeDeps(backend: FakeBackend): {
+  deps: UpdateDeps;
+  transport: FakeTransport;
+  sessions: InMemorySessionStore;
+} {
+  const transport = new FakeTransport();
+  const sessions = new InMemorySessionStore();
+  return { deps: { transport, backend, sessions }, transport, sessions };
+}
+
+/** Deja la sesion en el flujo unificado de persona (como tras tocar el boton del menu). */
+function enterUnifiedPerson(sessions: InMemorySessionStore): void {
+  sessions.set(CHAT, initialUnifiedEntryState("person") as unknown as ConversationState);
+}
+
+/** Update de texto plano. */
+function textUpdate(text: string, updateId = 1): unknown {
+  return { update_id: updateId, message: { chat: { id: CHAT }, text } };
+}
+
+/** Update de foto con descripcion al pie (caption), SIN `text`. */
+function captionUpdate(caption: string, updateId = 1): unknown {
+  return { update_id: updateId, message: { chat: { id: CHAT }, caption } };
+}
+
+describe("comandos globales dentro de unified_entry", () => {
+  it("/cancelar saca del flujo unificado (va a la maquina, no a la busqueda)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("/cancelar"), deps);
+
+    // Salio del flujo: la sesion volvio a idle y NO se disparo ninguna busqueda.
+    expect(sessions.get(CHAT)).toEqual(initialState);
+    expect(backend.searchCalls).toHaveLength(0);
+    // Respondio (volvimos al inicio), nunca silencio.
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("/ayuda dentro del flujo unificado tambien sale a la maquina", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    await handleUpdate(textUpdate("/ayuda"), deps);
+
+    expect(sessions.get(CHAT)).toEqual(initialState);
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(transport.allText()).toContain("Puedo ayudarte");
+  });
+});
+
+describe("paridad text/caption dentro de unified_entry", () => {
+  it("una foto con caption NO pierde el dato: dispara la busqueda con el caption", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedPerson(sessions);
+
+    // Foto con la descripcion al pie, sin texto plano.
+    await handleUpdate(captionUpdate("Maria Sintetica"), deps);
+
+    // El caption se consumio como texto del flujo: se busco con ese dato.
+    expect(backend.searchCalls).toHaveLength(1);
+    expect(backend.searchCalls[0]?.query).toBe("Maria Sintetica");
+    // Y respondio algo (el flujo avanzo, nunca silencio).
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+});

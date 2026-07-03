@@ -46,7 +46,12 @@ export interface UnifiedEntryHandlerDeps {
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
-/** Extrae chatId y texto de un update de Telegram de tipo mensaje. */
+/**
+ * Extrae chatId y texto de un update de Telegram de tipo mensaje. Toma `text` o, si no
+ * viene, el `caption` (Telegram pone al pie de una foto el texto en `caption`, no en
+ * `text`): asi una foto CON descripcion al pie no pierde el dato dentro del flujo
+ * unificado (paridad con handle-update, que ya usa `text ?? caption`).
+ */
 function parseTextMessage(
   rawUpdate: unknown,
 ): { chatId: number; text: string } | null {
@@ -54,8 +59,15 @@ function parseTextMessage(
   const message = (rawUpdate as Record<string, unknown>)["message"];
   if (typeof message !== "object" || message === null) return null;
   const chat = (message as Record<string, unknown>)["chat"];
-  const text = (message as Record<string, unknown>)["text"];
-  if (typeof text !== "string") return null;
+  const rawText = (message as Record<string, unknown>)["text"];
+  const rawCaption = (message as Record<string, unknown>)["caption"];
+  const text =
+    typeof rawText === "string"
+      ? rawText
+      : typeof rawCaption === "string"
+        ? rawCaption
+        : undefined;
+  if (text === undefined) return null;
   const chatId = (chat as Record<string, unknown> | null | undefined)?.["id"];
   if (typeof chatId !== "number") return null;
   return { chatId, text };

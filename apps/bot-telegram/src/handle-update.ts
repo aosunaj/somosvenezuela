@@ -81,6 +81,13 @@ const COMMANDS: Record<string, string> = {
   "/cancel": "/cancelar",
 };
 
+/**
+ * Comandos globales de SALIDA (ya normalizados): deben llegar SIEMPRE a la maquina para
+ * sacar a la persona de cualquier flujo, incluido unified_entry. `/start` se atiende
+ * aparte (emite el menu inline), por eso no esta aqui.
+ */
+const GLOBAL_RESET_COMMANDS: ReadonlySet<string> = new Set(["/ayuda", "/cancelar"]);
+
 // REENCUENTRO — comandos GLOBALES del REGISTRANTE. Responden a una notificacion PUSH
 // ("alguien busca a quien registraste; /conectar o /rechazar"). Se manejan FUERA de la
 // maquina de conversacion: la notificacion es push y la sesion del bot es in-memory por
@@ -331,9 +338,17 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
   // cuando AMBAS partes lo pidieron (guardrail #1: el telefono nunca viaja hasta entonces).
   if (await handleCompartirContacto(chatId, content, deps)) return;
 
-  // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja.
+  // B4: los comandos globales de salida (/ayuda, /cancelar) deben llegar SIEMPRE a la
+  // maquina para SALIR de cualquier flujo, aunque la sesion este en unified_entry. Sin
+  // esto, el handler unificado los tragaria como texto de busqueda y dejaria a la persona
+  // atrapada en el flujo. (/start ya se atendio arriba con el menu inline.)
+  const isGlobalReset = GLOBAL_RESET_COMMANDS.has(globalCommand(content));
+
+  // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja (salvo que
+  // sea un comando global de salida, que debe ir a la maquina).
   if (
-    await handleUnifiedEntryUpdate(rawUpdate, {
+    !isGlobalReset &&
+    (await handleUnifiedEntryUpdate(rawUpdate, {
       transport: deps.transport,
       sessions: deps.sessions as {
         get(chatId: number): unknown;
@@ -356,7 +371,7 @@ async function dispatch(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
         },
         subscribeToCase: async (_caseId: string, _domain: string) => ({ ok: true }),
       },
-    })
+    }))
   )
     return;
 
