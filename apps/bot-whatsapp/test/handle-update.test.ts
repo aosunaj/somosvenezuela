@@ -593,10 +593,16 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
 // maquina, asi que un usuario puede llegar a emitir `report_rescatado` (rescatado ->
 // "Yo lo encontré" -> busqueda -> elegir -> confirmar). El cliente HTTP de WhatsApp
 // (Modelo B) todavia NO tiene paridad con el de Telegram para este reporte (ver
-// ports.ts); por ahora el efecto se resuelve 'failed' de forma SEGURA (nunca crashea,
+// ports.ts); el efecto se resuelve 'unavailable' de forma SEGURA (nunca crashea,
 // nunca deja a la persona colgada) hasta que se sume esa paridad HTTP.
-describe("rama ENCONTRADOR (Fase D): sin paridad HTTP aun, resuelve 'failed' de forma segura", () => {
-  it("no crashea: responde el mensaje de fallo generico en vez de colgarse", async () => {
+//
+// FIX C (judgment-day): este canal NUNCA va a lograr procesar el reporte (no hay
+// paridad HTTP), asi que decirle "intentalo de nuevo" (FOUND_FAILED, pensado para
+// un fallo transitorio real) es enganoso para un reporte de vida-o-muerte. El
+// estado dedicado 'unavailable' muestra una copy honesta ("no disponible por este
+// canal por ahora"), sin insinuar un reintento que jamas va a funcionar.
+describe("rama ENCONTRADOR (Fase D): sin paridad HTTP aun, resuelve 'unavailable' de forma segura", () => {
+  it("no crashea: responde la copy honesta de 'no disponible por este canal', no la de reintentar", async () => {
     const backend = new FakeBackend({
       searchResults: [publicPersonFixture({ nombre: "Jose Sintetico" })],
     });
@@ -619,7 +625,14 @@ describe("rama ENCONTRADOR (Fase D): sin paridad HTTP aun, resuelve 'failed' de 
       ),
     ).resolves.toBeUndefined();
 
-    expect(transport.allText().toLowerCase()).toContain("no pudimos");
+    const out = transport.allText().toLowerCase();
+    expect(out).toContain("no esta disponible");
+    expect(out).toContain("canal");
+    // NO debe sugerir que reintentar puede funcionar: en WhatsApp esto nunca va a
+    // procesarse (sin paridad HTTP), asi que la copy de "intentalo de nuevo" es
+    // enganosa para un reporte de vida-o-muerte.
+    expect(out).not.toContain("no pudimos");
+    expect(out).not.toContain("intentalo de nuevo");
   });
 });
 

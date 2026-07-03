@@ -1452,6 +1452,9 @@ describe("flujo rescatado — rama ENCONTRADOR (intent 'found')", () => {
     ["consent_pending", "en curso"],
     ["operator_queue", "derivado"],
     ["failed", "no pudimos"],
+    // FIX C (judgment-day): estado dedicado para canales sin paridad HTTP (hoy,
+    // WhatsApp). Copy honesta, sin insinuar un reintento que jamas va a funcionar.
+    ["unavailable", "no esta disponible"],
   ] as const)("resultado '%s' muestra el mensaje correspondiente y vuelve al menu", (status, expectedFragment) => {
     const choosing = untilFoundChoosing("Maria");
     const confirming = step(choosing.state, text("1"));

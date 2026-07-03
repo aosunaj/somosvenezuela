@@ -656,6 +656,15 @@ export const FOUND_FAILED =
   "No pudimos procesar el reporte ahora mismo. Es posible que el sistema recien este " +
   "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
+// FIX C (judgment-day): copy honesta para canales sin paridad HTTP para este
+// reporte (hoy, WhatsApp). A diferencia de FOUND_FAILED (fallo transitorio real,
+// donde reintentar SI puede funcionar), aqui reintentar nunca va a funcionar
+// desde este canal: no insinuamos un reintento enganoso para un reporte de
+// vida-o-muerte.
+export const FOUND_UNAVAILABLE =
+  "Por ahora esta opcion no esta disponible por este canal. Estamos trabajando para " +
+  "habilitarla pronto. Gracias por avisar.";
+
 /** Traduce el `status` de `report_rescatado` a un mensaje calido y claro. */
 export function reportRescatadoMessage(status: ReportRescatadoResult["status"]): string {
   switch (status) {
@@ -669,5 +678,7 @@ export function reportRescatadoMessage(status: ReportRescatadoResult["status"]):
       return FOUND_OPERATOR_QUEUE;
     case "failed":
       return FOUND_FAILED;
+    case "unavailable":
+      return FOUND_UNAVAILABLE;
   }
 }

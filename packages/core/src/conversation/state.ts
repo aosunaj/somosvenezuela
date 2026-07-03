@@ -189,7 +189,13 @@ export type ReportRescatadoResult =
   | { readonly type: "report_rescatado"; readonly status: "human_review" }
   | { readonly type: "report_rescatado"; readonly status: "consent_pending" }
   | { readonly type: "report_rescatado"; readonly status: "operator_queue" }
-  | { readonly type: "report_rescatado"; readonly status: "failed" };
+  | { readonly type: "report_rescatado"; readonly status: "failed" }
+  // 'unavailable' (judgment-day FIX C): canal SIN paridad HTTP para este reporte
+  // (hoy, WhatsApp — ver apps/bot-whatsapp/src/handle-update.ts). Distinto de
+  // 'failed': ese es un fallo transitorio real (red, cold start) que SI puede
+  // resolverse reintentando; 'unavailable' nunca lo hara desde este canal, asi
+  // que la copy no debe insinuar un reintento enganoso.
+  | { readonly type: "report_rescatado"; readonly status: "unavailable" };
 
 /** Union de todos los resultados que el adaptador puede re-inyectar. */
 export type EffectResult =
