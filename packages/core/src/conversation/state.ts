@@ -21,6 +21,13 @@ import type { PublicNeed, PublicPerson, PublicPet, PublicZone } from "../schemas
 export interface Reply {
   readonly text: string;
   readonly buttons?: readonly (readonly string[])[];
+  /**
+   * ADDITIVE marker: when true, this reply IS the main menu (its `buttons` carry
+   * `menuButtons()`). Adapters MAY render it their own way: Telegram swaps it for the
+   * inline keyboard M-1; WhatsApp (and any adapter that ignores the flag) keeps sending
+   * `buttons` as its text reply keyboard, so behavior is unchanged for them.
+   */
+  readonly mainMenu?: true;
 }
 
 // ── Effect ───────────────────────────────────────────────────────────────────

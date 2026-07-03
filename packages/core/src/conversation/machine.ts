@@ -133,9 +133,9 @@ function result(
   return effect ? { state, replies, effect } : { state, replies };
 }
 
-/** Vuelve a idle mostrando el menu principal. */
+/** Vuelve a idle mostrando el menu principal (marcado para que el adaptador lo emita). */
 function toMenu(text: string): StepResult {
-  return result(initialState, [reply(text, M.menuButtons())]);
+  return result(initialState, [M.mainMenuReply(text)]);
 }
 
 // ── Entradas globales (comandos que aplican en cualquier estado) ─────────────
@@ -168,7 +168,7 @@ function handleGlobalCommand(command: string): StepResult | null {
     case CMD_START:
       return toMenu(M.WELCOME);
     case CMD_HELP:
-      return result(initialState, [reply(M.HELP), reply(M.WELCOME, M.menuButtons())]);
+      return result(initialState, [reply(M.HELP), M.mainMenuReply(M.WELCOME)]);
     case CMD_CANCEL:
       // /cancelar limpia cualquier draft y vuelve a idle (requisito MVP).
       return toMenu(M.CANCELLED);
@@ -235,7 +235,7 @@ function startFlow(choice: FlowChoice): StepResult {
     case "mark_found":
       return result({ flow: "mark_found", step: "loading" }, [], { type: "list_my_persons" });
     case "help":
-      return result(initialState, [reply(M.HELP), reply(M.WELCOME, M.menuButtons())]);
+      return result(initialState, [reply(M.HELP), M.mainMenuReply(M.WELCOME)]);
   }
 }
 
@@ -644,7 +644,7 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
       const { results } = input.result;
       if (results.length === 0) {
         // Sin coincidencias: volvemos a idle con el menu.
-        return result(initialState, [reply(M.SEARCH_NO_RESULTS), reply(M.WELCOME, M.menuButtons())]);
+        return result(initialState, [reply(M.SEARCH_NO_RESULTS), M.mainMenuReply(M.WELCOME)]);
       }
       // Con coincidencias: pasamos a 'choosing' guardando los ids PUBLICOS en orden.
       // El buscador podra elegir UNO por su numero para iniciar el reencuentro.
@@ -667,7 +667,7 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
           : input.result.status === "minor"
             ? M.REUNION_MINOR_BLOCKED
             : M.REUNION_REQUEST_FAILED;
-      return result(initialState, [reply(message), reply(M.WELCOME, M.menuButtons())]);
+      return result(initialState, [reply(message), M.mainMenuReply(M.WELCOME)]);
     }
     // Resultado inesperado para el paso actual: reofrecemos la busqueda desde el inicio.
     return result(
@@ -920,7 +920,7 @@ function stepSearchPets(state: SearchPetsState, input: FlowInput): StepResult {
     const { results } = input.result;
     const text = results.length === 0 ? M.SEARCH_PET_NO_RESULTS : M.searchPetResults(results);
     // Tras mostrar resultados volvemos a idle con el menu.
-    return result(initialState, [reply(text), reply(M.WELCOME, M.menuButtons())]);
+    return result(initialState, [reply(text), M.mainMenuReply(M.WELCOME)]);
   }
 
   // input.kind === 'text'
@@ -958,7 +958,7 @@ function stepBrowseZones(state: BrowseZonesState, input: FlowInput): StepResult 
     }
     const { zones } = input.result;
     const text = zones.length === 0 ? M.ZONES_EMPTY : M.zonesList(zones);
-    return result(initialState, [reply(text), reply(M.WELCOME, M.menuButtons())]);
+    return result(initialState, [reply(text), M.mainMenuReply(M.WELCOME)]);
   }
   // Texto mientras carga: lo ignoramos sin emitir respuesta.
   return result(state, []);
@@ -980,7 +980,7 @@ function stepBrowseNeeds(state: BrowseNeedsState, input: FlowInput): StepResult 
     }
     const { needs } = input.result;
     const text = needs.length === 0 ? M.NEEDS_EMPTY : M.needsList(needs);
-    return result(initialState, [reply(text), reply(M.WELCOME, M.menuButtons())]);
+    return result(initialState, [reply(text), M.mainMenuReply(M.WELCOME)]);
   }
   return result(state, []);
 }
@@ -999,7 +999,7 @@ function stepDelete(state: DeleteState, input: FlowInput): StepResult {
     if (state.step === "deleting" && input.result.type === "delete_person") {
       return input.result.ok
         ? toMenu(M.DELETE_DONE)
-        : result(initialState, [reply(M.DELETE_FAILED), reply(M.WELCOME, M.menuButtons())]);
+        : result(initialState, [reply(M.DELETE_FAILED), M.mainMenuReply(M.WELCOME)]);
     }
     // Resultado inesperado para el paso actual: reintentamos listando.
     return result({ flow: "delete", step: "loading" }, [], { type: "list_my_persons" });
@@ -1061,7 +1061,7 @@ function showMyPersons(
 ): StepResult {
   if (persons.length === 0) {
     const none = flow === "delete" ? M.DELETE_NONE : M.MARK_FOUND_NONE;
-    return result(initialState, [reply(none), reply(M.WELCOME, M.menuButtons())]);
+    return result(initialState, [reply(none), M.mainMenuReply(M.WELCOME)]);
   }
   const prompt = flow === "delete" ? M.DELETE_PICK : M.MARK_FOUND_PICK;
   return result(
@@ -1103,7 +1103,7 @@ function stepMarkFound(state: MarkFoundState, input: FlowInput): StepResult {
     if (state.step === "marking" && input.result.type === "mark_found") {
       return input.result.ok
         ? toMenu(M.MARK_FOUND_DONE)
-        : result(initialState, [reply(M.MARK_FOUND_FAILED), reply(M.WELCOME, M.menuButtons())]);
+        : result(initialState, [reply(M.MARK_FOUND_FAILED), M.mainMenuReply(M.WELCOME)]);
     }
     // Resultado inesperado para el paso actual: reintentamos listando.
     return result({ flow: "mark_found", step: "loading" }, [], { type: "list_my_persons" });

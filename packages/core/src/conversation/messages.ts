@@ -1,4 +1,5 @@
 import type { EstadoPersona } from "../enums.js";
+import type { Reply } from "./state.js";
 import type {
   OwnedPerson,
   PublicNeed,
@@ -51,6 +52,17 @@ export function menuButtons(): string[][] {
     [BUTTON.borrar],
     [BUTTON.ayuda],
   ];
+}
+
+/**
+ * SINGLE source of truth for "this reply IS the main menu". Carries the text reply
+ * keyboard (`menuButtons()`) for adapters that render it as-is (WhatsApp), plus the
+ * additive `mainMenu` marker so Telegram can swap it for the inline keyboard M-1.
+ * Every point that returns to the main menu MUST use this helper so all adapters see
+ * one consistent signal.
+ */
+export function mainMenuReply(text: string): Reply {
+  return { text, buttons: menuButtons(), mainMenu: true };
 }
 
 /** Teclado de confirmacion (confirmar / cancelar). */

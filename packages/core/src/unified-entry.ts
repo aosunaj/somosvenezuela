@@ -335,7 +335,7 @@ function stepSearching(
 
   if (input.result.type !== "search_result") {
     // Resultado inesperado: volvemos al inicio.
-    return { state: initialState, replies: [reply(M.WELCOME, M.menuButtons())] };
+    return { state: initialState, replies: [M.mainMenuReply(M.WELCOME)] };
   }
 
   const { results } = input.result;
@@ -391,7 +391,7 @@ function stepConfirming(
     // Usuario confirma: suscribirse al caso (B-1: NO abre relay/consentimiento entre buscadores).
     const best = state.candidates?.[0];
     if (best === undefined) {
-      return { state: initialState, replies: [reply(M.WELCOME, M.menuButtons())] };
+      return { state: initialState, replies: [M.mainMenuReply(M.WELCOME)] };
     }
     const newState: UnifiedEntryState = {
       flow: "unified_entry",
@@ -447,7 +447,7 @@ function stepSubscribing(
   }
 
   if (input.result.type !== "subscribe_to_case") {
-    return { state: initialState, replies: [reply(M.WELCOME, M.menuButtons())] };
+    return { state: initialState, replies: [M.mainMenuReply(M.WELCOME)] };
   }
 
   if (input.result.ok) {
@@ -455,10 +455,9 @@ function stepSubscribing(
     return {
       state: initialState,
       replies: [
-        reply(
+        M.mainMenuReply(
           "Te avisaremos si hay novedades sobre este caso. " +
           "Gracias por ayudar a que nadie se quede atras.",
-          M.menuButtons(),
         ),
       ],
     };
@@ -468,9 +467,8 @@ function stepSubscribing(
   return {
     state: initialState,
     replies: [
-      reply(
+      M.mainMenuReply(
         "No pudimos registrar tu seguimiento ahora mismo. Por favor, intentalo de nuevo en un momento.",
-        M.menuButtons(),
       ),
     ],
   };
@@ -508,7 +506,7 @@ function stepNoMatch(
   if (isCancel(text)) {
     return {
       state: initialState,
-      replies: [reply(M.CANCELLED, M.menuButtons())],
+      replies: [M.mainMenuReply(M.CANCELLED)],
     };
   }
 
