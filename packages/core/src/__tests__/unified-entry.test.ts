@@ -6,6 +6,8 @@ import {
   type UnifiedEntryInput,
   type UnifiedEntryResult,
   type UnifiedEntryDomain,
+  type AiExtractOutcome,
+  type AiProposal,
 } from "../unified-entry.js";
 
 // Tests TDD para el flujo unificado buscar/registrar (Slice U, spec-delta nucleo-ux).
@@ -47,6 +49,25 @@ function subscribeResult(ok: boolean): UnifiedEntryInput {
   };
 }
 
+/** Re-inyecta el resultado de la extraccion de IA (Fase C). */
+function aiExtractResult(outcome: AiExtractOutcome): UnifiedEntryInput {
+  return {
+    kind: "effect_result",
+    result: { type: "ai_extract", outcome },
+  };
+}
+
+/** Propuesta sintetica de IA de tipo "buscar persona". */
+function buscarPersonaProposal(overrides: Partial<AiProposal> = {}): AiProposal {
+  return {
+    intencion: "buscar",
+    dominio: "persona",
+    entidades: { nombre: "Maria", zona: "Caracas", descripcion: "cabello rizado" },
+    confianza: 0.9,
+    ...overrides,
+  };
+}
+
 describe("initialUnifiedEntryState", () => {
   it("debe tener flow unified_entry, step collecting, draft vacio, domain person", () => {
     const state = initialUnifiedEntryState("person");
@@ -63,17 +84,17 @@ describe("initialUnifiedEntryState", () => {
 });
 
 describe("stepUnifiedEntry — collecting", () => {
-  it("con texto libre, pasa a searching y emite efecto search_unified inmediato", () => {
+  it("con texto libre, pasa a extracting y emite efecto ai_extract (IA primero, Fase C)", () => {
     const state = initialUnifiedEntryState("person");
     const result = stepUnifiedEntry(state, text("Maria Lopez"));
-    // El bot busca inmediatamente al recibir el primer dato (UX emergencia)
-    expect(result.state.step).toBe("searching");
-    expect(result.effect?.type).toBe("search_unified");
-    const eff = result.effect as { type: "search_unified"; query: string };
-    expect(eff.query).toContain("Maria");
+    // Fase C: el texto libre ahora arranca la extraccion de IA (no busqueda directa).
+    expect(result.state.step).toBe("extracting");
+    expect(result.effect?.type).toBe("ai_extract");
+    const eff = result.effect as { type: "ai_extract"; text: string };
+    expect(eff.text).toContain("Maria");
   });
 
-  it("cuando el usuario provee buscar con draft acumulado, emite efecto search", () => {
+  it("cuando el usuario provee buscar con draft acumulado, emite ai_extract con el texto", () => {
     const state: UnifiedEntryState = {
       flow: "unified_entry",
       domain: "person",
@@ -82,8 +103,8 @@ describe("stepUnifiedEntry — collecting", () => {
     };
     const result = stepUnifiedEntry(state, text("buscar"));
     expect(result.effect).toBeDefined();
-    expect(result.effect?.type).toBe("search_unified");
-    expect((result.effect as { type: "search_unified"; query: string }).query).toContain("Maria");
+    expect(result.effect?.type).toBe("ai_extract");
+    expect((result.effect as { type: "ai_extract"; text: string }).text).toContain("Maria");
   });
 
   it("con draft vacio, sin texto, informa que se necesita al menos un dato", () => {
@@ -94,7 +115,7 @@ describe("stepUnifiedEntry — collecting", () => {
     expect(result.replies[0]!.text).toMatch(/al menos un dato|necesitamos un dato/i);
   });
 
-  it("buscar explícito con draft acumulado emite search_unified", () => {
+  it("buscar explícito con draft acumulado emite ai_extract", () => {
     const state: UnifiedEntryState = {
       flow: "unified_entry",
       domain: "person",
@@ -103,7 +124,134 @@ describe("stepUnifiedEntry — collecting", () => {
     };
     // Simula que el usuario quiere buscar ahora
     const result = stepUnifiedEntry(state, text("buscar"));
+    expect(result.effect?.type).toBe("ai_extract");
+  });
+});
+
+describe("stepUnifiedEntry — extracting (espera la extraccion de IA, Fase C)", () => {
+  const extractingState: UnifiedEntryState = {
+    flow: "unified_entry",
+    domain: "person",
+    step: "extracting",
+    draft: { rawInput: "Maria Lopez Caracas" },
+  };
+
+  it("ok:true (buscar) → ai_confirming con propuesta y pregunta de confirmacion", () => {
+    const result = stepUnifiedEntry(
+      extractingState,
+      aiExtractResult({ ok: true, proposal: buscarPersonaProposal() }),
+    );
+    expect(result.state.step).toBe("ai_confirming");
+    expect((result.state as UnifiedEntryState).proposal?.intencion).toBe("buscar");
+    const t = result.replies[0]!.text;
+    // Resumen humano-legible + pregunta Si/No (principio #4).
+    expect(t).toMatch(/correcto|si o no/i);
+    expect(t).toContain("Maria");
+    // Guardrail #1: nunca PII de contacto.
+    expect(t).not.toMatch(/\d{10,}/);
+  });
+
+  it("ok:false → busqueda clasica con el texto crudo (DEGRADACION obligatoria)", () => {
+    const result = stepUnifiedEntry(extractingState, aiExtractResult({ ok: false }));
+    expect(result.state.step).toBe("searching");
     expect(result.effect?.type).toBe("search_unified");
+    expect((result.effect as { type: "search_unified"; query: string }).query).toBe(
+      "Maria Lopez Caracas",
+    );
+  });
+
+  it("ok:true pero intencion desconocida → busqueda clasica (no accionable)", () => {
+    const result = stepUnifiedEntry(
+      extractingState,
+      aiExtractResult({
+        ok: true,
+        proposal: {
+          intencion: "desconocida",
+          dominio: "desconocido",
+          entidades: {},
+          confianza: 0.95,
+        },
+      }),
+    );
+    expect(result.state.step).toBe("searching");
+    expect(result.effect?.type).toBe("search_unified");
+    expect((result.effect as { type: "search_unified"; query: string }).query).toBe(
+      "Maria Lopez Caracas",
+    );
+  });
+
+  it("ignora texto mientras espera la extraccion (sin salida colgada, sale por comando en el adaptador)", () => {
+    const result = stepUnifiedEntry(extractingState, text("hola"));
+    expect(result.state.step).toBe("extracting");
+    expect(result.replies).toHaveLength(0);
+    expect(result.effect).toBeUndefined();
+  });
+});
+
+describe("stepUnifiedEntry — ai_confirming (revision humana de la propuesta, Fase C)", () => {
+  function confirmingWith(proposal: AiProposal, rawInput = "texto crudo del usuario"): UnifiedEntryState {
+    return {
+      flow: "unified_entry",
+      domain: "person",
+      step: "ai_confirming",
+      draft: { rawInput },
+      proposal,
+    };
+  }
+
+  it("'si' con intencion buscar → search_unified con la query de las entidades", () => {
+    const result = stepUnifiedEntry(confirmingWith(buscarPersonaProposal()), text("si"));
+    expect(result.state.step).toBe("searching");
+    expect(result.effect?.type).toBe("search_unified");
+    const q = (result.effect as { type: "search_unified"; query: string }).query;
+    expect(q).toContain("Maria");
+    expect(q).toContain("Caracas");
+  });
+
+  it("'si' con intencion buscar y dominio mascota → search_unified domain pet", () => {
+    const proposal = buscarPersonaProposal({
+      dominio: "mascota",
+      entidades: { nombre: "Firulais", raza: "labrador" },
+    });
+    const result = stepUnifiedEntry(confirmingWith(proposal), text("si"));
+    const eff = result.effect as { type: "search_unified"; domain: UnifiedEntryDomain };
+    expect(eff.type).toBe("search_unified");
+    expect(eff.domain).toBe("pet");
+  });
+
+  it("'si' con intencion registrar → arranca el flujo register de la maquina", () => {
+    const proposal = buscarPersonaProposal({ intencion: "registrar", dominio: "persona" });
+    const result = stepUnifiedEntry(confirmingWith(proposal), text("si"));
+    expect(result.state.flow).toBe("register");
+    expect(result.replies[0]!.text).toMatch(/nombre/i);
+  });
+
+  it("'si' con intencion registrar y dominio mascota → flujo register_pet", () => {
+    const proposal = buscarPersonaProposal({
+      intencion: "registrar",
+      dominio: "mascota",
+      entidades: { nombre: "Firulais" },
+    });
+    const result = stepUnifiedEntry(confirmingWith(proposal), text("si"));
+    expect(result.state.flow).toBe("register_pet");
+  });
+
+  it("'no' → busqueda clasica por keywords con el texto crudo", () => {
+    const result = stepUnifiedEntry(
+      confirmingWith(buscarPersonaProposal(), "texto crudo del usuario"),
+      text("no"),
+    );
+    expect(result.state.step).toBe("searching");
+    expect(result.effect?.type).toBe("search_unified");
+    expect((result.effect as { type: "search_unified"; query: string }).query).toBe(
+      "texto crudo del usuario",
+    );
+  });
+
+  it("respuesta no reconocida → re-pregunta sin avanzar", () => {
+    const result = stepUnifiedEntry(confirmingWith(buscarPersonaProposal()), text("quizas"));
+    expect(result.state.step).toBe("ai_confirming");
+    expect(result.replies[0]!.text).toMatch(/si o no|correcto/i);
   });
 });
 
@@ -286,23 +434,27 @@ describe("stepUnifiedEntry — no_match (ofrecer registro)", () => {
 });
 
 describe("paridad mascotas (Slice P)", () => {
-  it("el flujo de mascota sigue las mismas reglas de busqueda/dedup que persona", () => {
+  it("el flujo de mascota conserva el dominio pet al arrancar la extraccion", () => {
     const state = initialUnifiedEntryState("pet");
-    // Con texto libre, el bot busca inmediatamente y emite search_unified con domain=pet
+    // Fase C: el texto libre arranca la extraccion; el dominio pet queda en el estado.
     const withInput = stepUnifiedEntry(state, text("Firulais perro labrador"));
-    expect(withInput.effect?.type).toBe("search_unified");
-    const eff = withInput.effect as { type: "search_unified"; domain: UnifiedEntryDomain };
-    expect(eff.domain).toBe("pet");
-    expect(eff.query).toContain("Firulais");
+    expect(withInput.effect?.type).toBe("ai_extract");
+    expect((withInput.effect as { type: "ai_extract"; text: string }).text).toContain("Firulais");
+    expect((withInput.state as UnifiedEntryState).domain).toBe("pet");
+    expect(withInput.state.step).toBe("extracting");
   });
 
   it("auto-match de mascota NUNCA emite efecto de conexion automatica (guardrail Slice P)", () => {
-    // Este test verifica que el flujo unificado para mascotas nunca abre el camino auto
+    // Este test verifica que el flujo unificado para mascotas nunca abre el camino auto.
+    // Tras la degradacion (ok:false), el efecto sigue siendo search_unified, jamas auto-connect.
     const state = initialUnifiedEntryState("pet");
     const withInput = stepUnifiedEntry(state, text("Firulais labrador"));
-    const searching = stepUnifiedEntry(withInput.state as UnifiedEntryState, text("buscar"));
-    // El efecto debe ser search_unified (busqueda), no consent/auto-connect
+    const searching = stepUnifiedEntry(
+      withInput.state as UnifiedEntryState,
+      aiExtractResult({ ok: false }),
+    );
     if (searching.effect) {
+      expect(searching.effect.type).toBe("search_unified");
       expect(searching.effect.type).not.toBe("open_consent");
       expect(searching.effect.type).not.toBe("auto_connect");
     }
