@@ -6,3 +6,4 @@ export * from "./enums.js";
 export * from "./schemas.js";
 export * from "./rules.js";
 export * from "./conversation/index.js";
+export * from "./trivial-input.js";

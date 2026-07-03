@@ -17,6 +17,7 @@
 import type { ConversationState, Reply } from "./conversation/state.js";
 import { initialState } from "./conversation/state.js";
 import * as M from "./conversation/messages.js";
+import { isTrivialInput } from "./trivial-input.js";
 
 // ── Tipos del dominio ─────────────────────────────────────────────────────────
 
@@ -334,6 +335,48 @@ export function stepUnifiedEntry(
   }
 }
 
+// ── Deteccion de dominio por palabras clave (FIX 4, judgment-day) ─────────────
+//
+// Antes, el cold-start (adaptador) SIEMPRE arrancaba en dominio "person" a
+// ciegas: si la IA degradaba (sin clave, timeout, error), una mascota se
+// buscaba en la tabla de PERSONAS ("se perdio mi perro" -> busca personas).
+//
+// `detectDomainFromText` es el fallback SEGURO cuando no hay (o falla) la IA:
+// una funcion PURA por palabras clave, CONSERVADORA — solo devuelve "pet" ante
+// una mencion EXPLICITA de mascota; cualquier otro caso cae en "person" (el
+// default de siempre).
+
+/** Palabras que indican explicitamente que el mensaje trata de una MASCOTA. */
+const PET_KEYWORDS: ReadonlySet<string> = new Set([
+  "mascota",
+  "mascotas",
+  "perro",
+  "perra",
+  "gato",
+  "gata",
+  "cachorro",
+  "cachorra",
+  "animal",
+]);
+
+/** Minusculas, sin acentos — para comparar tokens contra `PET_KEYWORDS`. */
+function normalizeForDomainMatch(text: string): string {
+  return text.toLowerCase().normalize("NFD").replace(/\p{Diacritic}/gu, "");
+}
+
+/**
+ * Detecta el dominio (persona/mascota) a partir de palabras clave EXPLICITAS en
+ * `text`. Tokeniza por letras (no por substrings) para no confundir, p. ej.,
+ * "zapato" con "gato". Devuelve "pet" SOLO si encuentra una palabra clave de
+ * mascota; en cualquier otro caso devuelve "person" (default conservador).
+ */
+export function detectDomainFromText(text: string): UnifiedEntryDomain {
+  const normalized = normalizeForDomainMatch(text);
+  const tokens = normalized.split(/[^\p{L}]+/u).filter((t) => t.length > 0);
+  const hasPetKeyword = tokens.some((token) => PET_KEYWORDS.has(token));
+  return hasPetKeyword ? "pet" : "person";
+}
+
 // ── Helpers de la capa de IA (Fase C) ──────────────────────────────────────────
 
 /**
@@ -431,6 +474,15 @@ function stepCollecting(
         replies: [reply("Necesitamos al menos un dato para buscar. Cuentanos el nombre, zona u otras senas.")],
       };
     }
+    // FIX 3 (judgment-day): si lo acumulado es trivial (saludo, digitos cortos...),
+    // no vale la pena invocar la IA — vamos DIRECTO a la busqueda clasica por keywords.
+    if (isTrivialInput(query)) {
+      return {
+        state: toSearchingState(state.domain, state.draft),
+        replies: [],
+        effect: { type: "search_unified", query, domain: state.domain },
+      };
+    }
     const newState: UnifiedEntryState = { ...state, step: UNIFIED_STEPS.EXTRACTING };
     return {
       state: newState,
@@ -446,6 +498,19 @@ function stepCollecting(
   const accumulated = state.draft.rawInput
     ? `${state.draft.rawInput} ${text}`
     : text;
+
+  // FIX 3 (judgment-day, ALTO): un texto trivial (saludo, "1", "gracias"...) NO
+  // dispara la IA — sigue el camino clasico de busqueda por keywords, igual que si
+  // la IA no estuviera disponible. El stack es 100% GRATUITO: no gastamos cuota de
+  // IA en texto que evidentemente no describe a nadie.
+  if (isTrivialInput(accumulated)) {
+    return {
+      state: toSearchingState(state.domain, { rawInput: accumulated }),
+      replies: [],
+      effect: { type: "search_unified", query: accumulated, domain: state.domain },
+    };
+  }
+
   const newState: UnifiedEntryState = {
     flow: "unified_entry",
     domain: state.domain,
@@ -491,10 +556,15 @@ function stepExtracting(
 
   // Degradacion o propuesta no accionable → busqueda clasica (identica a la de antes).
   if (!outcome.ok || outcome.proposal.intencion === "desconocida") {
+    // FIX 4 (judgment-day): si el texto acumulado menciona una mascota de forma
+    // explicita, usamos ESE dominio para la busqueda clasica (nunca al reves: un
+    // dominio "pet" ya elegido, p. ej. via el menu, NUNCA se degrada a "person"
+    // solo porque el texto acumulado no repite la palabra clave).
+    const domain = detectDomainFromText(rawText) === "pet" ? "pet" : state.domain;
     return {
-      state: toSearchingState(state.domain, state.draft),
+      state: toSearchingState(domain, state.draft),
       replies: [],
-      effect: { type: "search_unified", query: rawText, domain: state.domain },
+      effect: { type: "search_unified", query: rawText, domain },
     };
   }
 

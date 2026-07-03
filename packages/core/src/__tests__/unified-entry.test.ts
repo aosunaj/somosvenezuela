@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   stepUnifiedEntry,
   initialUnifiedEntryState,
+  detectDomainFromText,
   type UnifiedEntryState,
   type UnifiedEntryInput,
   type UnifiedEntryResult,
@@ -458,5 +459,95 @@ describe("paridad mascotas (Slice P)", () => {
       expect(searching.effect.type).not.toBe("open_consent");
       expect(searching.effect.type).not.toBe("auto_connect");
     }
+  });
+});
+
+// FIX 3 (judgment-day, ALTO): un texto trivial (saludo, digitos cortos...) NO debe
+// disparar `ai_extract` — sigue el camino clasico de busqueda por keywords, igual que
+// si la IA no estuviera disponible (el stack es 100% GRATUITO).
+describe("stepUnifiedEntry — collecting con texto trivial NO invoca la IA (FIX 3)", () => {
+  it.each(["hola", "1", "gracias", "ok", "si", "no"])(
+    "texto trivial '%s' va DIRECTO a search_unified (no ai_extract)",
+    (trivialText) => {
+      const state = initialUnifiedEntryState("person");
+      const result = stepUnifiedEntry(state, text(trivialText));
+      expect(result.effect?.type).toBe("search_unified");
+      expect(result.state.step).toBe("searching");
+    },
+  );
+
+  it("un mensaje real ('busco a Rocío en La Guaira') SI dispara ai_extract", () => {
+    const state = initialUnifiedEntryState("person");
+    const result = stepUnifiedEntry(state, text("busco a Rocío en La Guaira"));
+    expect(result.effect?.type).toBe("ai_extract");
+    expect(result.state.step).toBe("extracting");
+  });
+
+  it("el boton 'buscar' con draft TRIVIAL acumulado tambien va directo a search_unified", () => {
+    const state: UnifiedEntryState = {
+      flow: "unified_entry",
+      domain: "person",
+      step: "collecting",
+      draft: { rawInput: "hola" },
+    };
+    const result = stepUnifiedEntry(state, text("buscar"));
+    expect(result.effect?.type).toBe("search_unified");
+  });
+});
+
+// FIX 4 (judgment-day, MEDIO): el cold-start fijaba dominio "person" a ciegas; si la
+// IA degradaba, una mascota se buscaba en la tabla de personas. `detectDomainFromText`
+// es el fallback SEGURO por palabras clave.
+describe("detectDomainFromText (FIX 4)", () => {
+  it.each(["se perdió mi perro Firulais en Catia", "es mi gata", "vi un cachorro perdido"])(
+    "detecta dominio 'pet' en: %s",
+    (petText) => {
+      expect(detectDomainFromText(petText)).toBe("pet");
+    },
+  );
+
+  it.each(["busco a mi hermano", "Rocío, 47, La Guaira", "un zapato perdido"])(
+    "detecta dominio 'person' (default) en: %s",
+    (personText) => {
+      expect(detectDomainFromText(personText)).toBe("person");
+    },
+  );
+
+  it("NUNCA degrada un dominio 'pet' ya elegido de vuelta a 'person' en la rama de degradacion", () => {
+    // Dominio 'pet' establecido (p. ej. via menu); el texto acumulado NO repite la
+    // palabra clave ("Firulais labrador" no menciona "perro"/"mascota"...).
+    const extractingState: UnifiedEntryState = {
+      flow: "unified_entry",
+      domain: "pet",
+      step: "extracting",
+      draft: { rawInput: "Firulais labrador" },
+    };
+    const result = stepUnifiedEntry(
+      extractingState,
+      { kind: "effect_result", result: { type: "ai_extract", outcome: { ok: false } } },
+    );
+    expect(result.effect?.type).toBe("search_unified");
+    expect((result.effect as { type: "search_unified"; domain: UnifiedEntryDomain }).domain).toBe(
+      "pet",
+    );
+  });
+
+  it("promueve dominio a 'pet' en la degradacion cuando el texto SI menciona una mascota", () => {
+    // Cold-start ingenuo en "person" (comportamiento previo al FIX 4), pero el texto
+    // acumulado SI menciona explicitamente una mascota: la degradacion debe corregir.
+    const extractingState: UnifiedEntryState = {
+      flow: "unified_entry",
+      domain: "person",
+      step: "extracting",
+      draft: { rawInput: "se perdió mi perro Firulais en Catia" },
+    };
+    const result = stepUnifiedEntry(
+      extractingState,
+      { kind: "effect_result", result: { type: "ai_extract", outcome: { ok: false } } },
+    );
+    expect(result.effect?.type).toBe("search_unified");
+    expect((result.effect as { type: "search_unified"; domain: UnifiedEntryDomain }).domain).toBe(
+      "pet",
+    );
   });
 });

@@ -1,6 +1,7 @@
 import {
   initialState,
   isGlobalCommand,
+  isTrivialInput,
   step,
   RESCUE,
   type ConversationInput,
@@ -10,7 +11,7 @@ import {
   type StepResult,
 } from "core";
 import { scanRelayContent } from "core/utils/scanRelayContent";
-import { initialUnifiedEntryState } from "core/unified-entry";
+import { detectDomainFromText, initialUnifiedEntryState } from "core/unified-entry";
 import { sendReplies } from "./send-replies.js";
 import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
@@ -473,12 +474,25 @@ async function dispatch(
   // SIN cliente IA (o sin clave), NO se toca nada: idle + texto sigue mostrando el
   // menu por la maquina (comportamiento EXACTO de hoy). Va tras el relay-intercept
   // (un relay activo gana) y solo para texto libre.
+  //
+  // FIX 3 (judgment-day, ALTO): si el texto es TRIVIAL (saludo, "1", "gracias"...),
+  // NO arrancamos el flujo unificado — mostramos el menu clasico, sin gastar una
+  // llamada a la IA en algo que evidentemente no describe a nadie (stack gratuito).
+  //
+  // FIX 4 (judgment-day, MEDIO): el dominio inicial ya NO se fija a ciegas en
+  // "person" — `detectDomainFromText` mira palabras clave de mascota en el
+  // mensaje, asi que si la IA degrada mas adelante la busqueda clasica cae en el
+  // dominio correcto (antes: "se perdio mi perro" buscaba en la tabla de personas).
   if (
     input.kind === "text" &&
     deps.ai?.client != null &&
-    isIdleSession(deps.sessions.get(chatId))
+    isIdleSession(deps.sessions.get(chatId)) &&
+    !isTrivialInput(input.text)
   ) {
-    deps.sessions.set(chatId, initialUnifiedEntryState("person") as unknown as ConversationState);
+    deps.sessions.set(
+      chatId,
+      initialUnifiedEntryState(detectDomainFromText(input.text)) as unknown as ConversationState,
+    );
     if (await handleUnifiedEntryUpdate(rawUpdate, unifiedEntryDeps(deps))) return;
   }
 
