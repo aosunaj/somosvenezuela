@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { initialState, type ConversationState } from "core";
-import { initialUnifiedEntryState } from "core/unified-entry";
+import { initialUnifiedEntryState, type UnifiedEntryState } from "core/unified-entry";
 import { handleUpdate, type UpdateDeps } from "../src/handle-update.js";
 import { InMemorySessionStore } from "../src/session-store.js";
 import { FakeBackend, FakeTransport } from "./fakes.js";
@@ -27,6 +27,35 @@ function makeDeps(backend: FakeBackend): {
 /** Deja la sesion en el flujo unificado de persona (como tras tocar el boton del menu). */
 function enterUnifiedPerson(sessions: InMemorySessionStore): void {
   sessions.set(CHAT, initialUnifiedEntryState("person") as unknown as ConversationState);
+}
+
+/**
+ * Deja la sesion en `unified_entry` con step "extracting" (esperando la extraccion de
+ * IA) o "ai_confirming" (esperando el Si/No de la propuesta). Usado por FIX 5.
+ */
+function enterUnifiedStep(
+  sessions: InMemorySessionStore,
+  step: "extracting" | "ai_confirming",
+): void {
+  const base: UnifiedEntryState = {
+    flow: "unified_entry",
+    domain: "person",
+    step,
+    draft: { rawInput: "Rocío en La Guaira" },
+  };
+  const state: UnifiedEntryState =
+    step === "ai_confirming"
+      ? {
+          ...base,
+          proposal: {
+            intencion: "buscar",
+            dominio: "persona",
+            entidades: { nombre: "Rocío", zona: "La Guaira" },
+            confianza: 0.9,
+          },
+        }
+      : base;
+  sessions.set(CHAT, state as unknown as ConversationState);
 }
 
 /** Update de texto plano. */
@@ -150,5 +179,59 @@ describe("FIX 2: otros comandos globales tambien salen de unified_entry (no solo
 
     expect(backend.searchCalls).toHaveLength(1);
     expect(backend.searchCalls[0]?.query).toBe("Rocío");
+  });
+});
+
+// FIX 5 (judgment-day, MEDIO): el mecanismo (isGlobalCommand, Fase B) YA funciona para
+// sacar de "extracting"/"ai_confirming", pero faltaba el test que lo pruebe: una sesion
+// EN ESOS pasos (esperando la extraccion de IA o la confirmacion Si/No) debe poder
+// salir con /cancelar o con cualquier otro comando global (/buscar arranca ese flujo).
+describe("FIX 5: /cancelar y comandos globales sacan de extracting/ai_confirming", () => {
+  it("/cancelar en step 'extracting' vuelve a idle (no queda colgado esperando la IA)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedStep(sessions, "extracting");
+
+    await handleUpdate(textUpdate("/cancelar"), deps);
+
+    expect(sessions.get(CHAT)).toEqual(initialState);
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("/cancelar en step 'ai_confirming' vuelve a idle (no queda colgado esperando el Si/No)", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+    enterUnifiedStep(sessions, "ai_confirming");
+
+    await handleUpdate(textUpdate("/cancelar"), deps);
+
+    expect(sessions.get(CHAT)).toEqual(initialState);
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(transport.sent.length).toBeGreaterThan(0);
+  });
+
+  it("un comando global (/buscar) en step 'extracting' arranca ese flujo (no se traga como texto)", async () => {
+    const backend = new FakeBackend();
+    const { deps, sessions } = makeDeps(backend);
+    enterUnifiedStep(sessions, "extracting");
+
+    await handleUpdate(textUpdate("/buscar"), deps);
+
+    expect(backend.searchCalls).toHaveLength(0);
+    const state = sessions.get(CHAT) as ConversationState;
+    expect(state.flow).toBe("search");
+  });
+
+  it("un comando global (/buscar) en step 'ai_confirming' arranca ese flujo (no se cuela como Si/No)", async () => {
+    const backend = new FakeBackend();
+    const { deps, sessions } = makeDeps(backend);
+    enterUnifiedStep(sessions, "ai_confirming");
+
+    await handleUpdate(textUpdate("/buscar"), deps);
+
+    expect(backend.searchCalls).toHaveLength(0);
+    const state = sessions.get(CHAT) as ConversationState;
+    expect(state.flow).toBe("search");
   });
 });
