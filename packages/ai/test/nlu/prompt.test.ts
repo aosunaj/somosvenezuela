@@ -76,3 +76,41 @@ describe("redactPhones — formatos venezolanos que el PHONE_REGEX de core NO cu
     expect(redacted).toContain("gracias");
   });
 });
+
+// FIX 3 (judgment-day pre-prod gate, CRITICAL): la clase de separadores del
+// candidato solo aceptaba [\s.\-]. Un telefono unido por CUALQUIER otro
+// separador (coma, barra, punto medio, guion corto/largo, etc.) se partia en
+// trozos < PHONE_MIN_DIGITS y se fugaba ENTERO a Claude (un tercero) — misma
+// clase de bug que FIX 2, invariante #1. Datos SINTETICOS. Regla real: un
+// telefono son digitos unidos por cualquier cosa que NO sea una letra.
+describe("redactPhones — separadores fuera de [\\s.\\-] que se fugaban (FIX 3)", () => {
+  it.each([
+    ["coma", "0412,123,4567"],
+    ["barra", "0412/123/4567"],
+    ["punto medio", "0412·123·4567"],
+    ["guion corto (en dash)", "0412–123–4567"],
+    ["guion largo (em dash)", "0412—123—4567"],
+    ["coma con espacios (realista)", "wsp 0412, 123, 4567"],
+    ["barras con espacios (realista)", "mi numero 0412 / 123 / 4567"],
+  ])("redacta: %s (%s)", (_label, phoneText) => {
+    const redacted = redactPhones(phoneText);
+    expect(redacted).not.toContain("412");
+    expect(redacted).toContain("[teléfono omitido]");
+  });
+
+  it("redacta con guion largo y conserva el resto de la frase", () => {
+    const redacted = redactPhones("llamame al 0412—123—4567, gracias");
+    expect(redacted).not.toContain("412");
+    expect(redacted).toContain("llamame al");
+    expect(redacted).toContain("gracias");
+  });
+
+  // Anti-regresion: ensanchar los separadores NO debe redactar numeros cortos.
+  it.each([
+    ["edad suelta", "47"],
+    ["edad en frase", "tengo 47 años"],
+    ["numeros cortos separados por palabras", "8 gatos y 3 perros"],
+  ])("NO redacta: %s (%s)", (_label, text) => {
+    expect(redactPhones(text)).toBe(text);
+  });
+});

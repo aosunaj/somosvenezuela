@@ -20,15 +20,23 @@ import type { NluPrompt } from "./client.js";
  * Broad candidate detector for phone-like spans. Matches one or more digit
  * groups of 1-4 digits (the granularity of every common phone-formatting
  * convention: area code, exchange, line), optionally prefixed with `+` or
- * wrapped in parentheses, joined by common separators (space, dot, hyphen) OR
- * by NOTHING at all (so a fully-contiguous number like "04121234567" is also
- * captured, chunked internally into groups of up to 4 digits).
+ * wrapped in parentheses, joined by ANY run of non-letter characters — space,
+ * dot, hyphen, comma, slash, middle-dot, en/em dash, or nothing at all (so a
+ * fully-contiguous number like "04121234567" is also captured).
+ *
+ * FIX 3 (judgment-day pre-prod gate, CRITICAL): the separator class used to be
+ * a FIXED set `[\s.\-]`. Any number grouped by a character outside it (comma,
+ * slash, ·, –, —, …) split into sub-7-digit chunks and LEAKED verbatim to
+ * Claude. Enumerating separators is a losing game, so the rule is now the real
+ * one: a phone number is digits joined by anything that is NOT a letter
+ * (`[^\d\p{L}]`, u-flag). A letter is what ENDS a phone span, so prose (ages,
+ * "8 años") is untouched.
  *
  * OVER-INCLUSIVE ON PURPOSE: a bare age like "47" also matches this shape (it
  * is, after all, 1-4 digits) — but `redactPhones` below only redacts a match
  * when it clears `PHONE_MIN_DIGITS`, so short numbers are never touched.
  */
-const PHONE_CANDIDATE_REGEX = /\+?\(?\d{1,4}\)?(?:[\s.\-]*\(?\d{1,4}\)?)*/g;
+const PHONE_CANDIDATE_REGEX = /\+?\(?\d{1,4}\)?(?:[^\d\p{L}]*\(?\d{1,4}\)?)*/gu;
 
 /**
  * Minimum total digit count (separators excluded) for a candidate span to be
