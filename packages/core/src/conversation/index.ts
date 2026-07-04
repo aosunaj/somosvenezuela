@@ -2,9 +2,12 @@
 // Tipos y reducer PUROS; sin red, BD ni transporte. Los adaptadores la consumen.
 
 export * from "./state.js";
-export { step } from "./machine.js";
+export { step, isGlobalCommand } from "./machine.js";
 export {
   BUTTON,
+  RESCUE,
+  WELCOME,
+  HELP,
   menuButtons,
   confirmButtons,
   skipButtons,
@@ -19,4 +22,8 @@ export {
   markFoundConfirm,
   zonesList,
   needsList,
+  roleButtons,
+  foundPickPrompt,
+  foundConfirm,
+  reportRescatadoMessage,
 } from "./messages.js";

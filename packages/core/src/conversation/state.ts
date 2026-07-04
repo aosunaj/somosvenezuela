@@ -21,6 +21,13 @@ import type { PublicNeed, PublicPerson, PublicPet, PublicZone } from "../schemas
 export interface Reply {
   readonly text: string;
   readonly buttons?: readonly (readonly string[])[];
+  /**
+   * ADDITIVE marker: when true, this reply IS the main menu (its `buttons` carry
+   * `menuButtons()`). Adapters MAY render it their own way: Telegram swaps it for the
+   * inline keyboard M-1; WhatsApp (and any adapter that ignores the flag) keeps sending
+   * `buttons` as its text reply keyboard, so behavior is unchanged for them.
+   */
+  readonly mainMenu?: true;
 }
 
 // ── Effect ───────────────────────────────────────────────────────────────────
@@ -69,7 +76,15 @@ export type Effect =
   // Vistas de SOLO LECTURA del mapa: no llevan query ni dato alguno; el adaptador
   // hace un GET publico al backend (paridad bot<->web). Sin contacto ni PII.
   | { readonly type: "list_zones" }
-  | { readonly type: "list_needs" };
+  | { readonly type: "list_needs" }
+  // Fase D ("pregunta primero"): el BUSCADOR reporta haber encontrado a una persona
+  // YA REGISTRADA en el sistema. Reusa el mismo POST /rescatado que antes solo
+  // aceptaba un id pegado a mano (comando retirado /reportar_rescatado); el backend
+  // valida guards (menor, fallecida, consent-race) y notifica al REGISTRANTE para que
+  // confirme. Solo transporta el id publico de la persona (guardrail #1): sin
+  // searchId, asi el backend enruta a revision humana (operator_queue) por diseno,
+  // ya que no hay una busqueda formal previa que correlacionar.
+  | { readonly type: "report_rescatado"; readonly personId: string };
 
 // ── Effect result (re-inyectado por el adaptador) ────────────────────────────
 
@@ -164,6 +179,24 @@ export type ListNeedsResult = {
   readonly needs: readonly PublicNeed[];
 };
 
+/**
+ * Resultado de `report_rescatado` (Fase D). Discrimina por `status`, espejando los
+ * estados que ya devuelve el backend en POST /rescatado. Sin dato de contacto alguno
+ * (guardrail #1): la maquina solo traduce el estado a un mensaje calido y claro.
+ */
+export type ReportRescatadoResult =
+  | { readonly type: "report_rescatado"; readonly status: "queued" }
+  | { readonly type: "report_rescatado"; readonly status: "human_review" }
+  | { readonly type: "report_rescatado"; readonly status: "consent_pending" }
+  | { readonly type: "report_rescatado"; readonly status: "operator_queue" }
+  | { readonly type: "report_rescatado"; readonly status: "failed" }
+  // 'unavailable' (judgment-day FIX C): canal SIN paridad HTTP para este reporte
+  // (hoy, WhatsApp — ver apps/bot-whatsapp/src/handle-update.ts). Distinto de
+  // 'failed': ese es un fallo transitorio real (red, cold start) que SI puede
+  // resolverse reintentando; 'unavailable' nunca lo hara desde este canal, asi
+  // que la copy no debe insinuar un reintento enganoso.
+  | { readonly type: "report_rescatado"; readonly status: "unavailable" };
+
 /** Union de todos los resultados que el adaptador puede re-inyectar. */
 export type EffectResult =
   | CreatePersonResult
@@ -175,7 +208,8 @@ export type EffectResult =
   | RequestReunionResult
   | ListMyPersonsResult
   | ListZonesResult
-  | ListNeedsResult;
+  | ListNeedsResult
+  | ReportRescatadoResult;
 
 // ── Input ────────────────────────────────────────────────────────────────────
 
@@ -261,7 +295,9 @@ export type ConversationState =
       readonly flow: "search";
       // Pasos GUIADOS (nombre -> apellidos -> edad -> zona -> descripcion), cada uno
       // salteable, espejando el registro. Tras recolectar se dispara la busqueda
-      // ('searching') y, con resultados, se ofrece conectar ('choosing'/'requesting').
+      // ('searching') y, con resultados, se ofrece conectar ('choosing'/'requesting')
+      // o, con intent 'found' (Fase D), confirmar antes de reportar
+      // ('choosing'/'confirm_found'/'reporting').
       readonly step:
         | "nombre"
         | "apellidos"
@@ -273,12 +309,33 @@ export type ConversationState =
         | "menor"
         | "searching"
         | "choosing"
-        | "requesting";
+        | "requesting"
+        // Fase D ("lo encontré"): confirma el nombre elegido antes de reportar, y
+        // espera el resultado de `report_rescatado`.
+        | "confirm_found"
+        | "reporting";
       // Datos acumulados durante la recoleccion guiada (presente en los pasos guiados).
       readonly draft?: SearchDraft;
-      // En 'choosing'/'requesting': ids PUBLICOS de las personas mostradas, en el orden
-      // en que se listaron. El buscador elige por su numero; el id NO es PII (guardrail #1).
+      // En 'choosing'/'requesting' (intent 'reunion', DEFAULT): ids PUBLICOS de las
+      // personas mostradas, en el orden en que se listaron. El buscador elige por su
+      // numero; el id NO es PII (guardrail #1).
       readonly candidates?: readonly string[];
+      /**
+       * En 'choosing' con intent 'found' (Fase D): candidatos CON NOMBRE incluido.
+       * A diferencia de `candidates` (solo ids, reencuentro), el reporte de "lo
+       * encontré" necesita el nombre para el eco de confirmacion (`confirm_found`)
+       * antes de emitir `report_rescatado`. Ausente en el flujo reunion.
+       */
+      readonly foundCandidates?: readonly { readonly id: string; readonly nombre: string }[];
+      /**
+       * Quien es, respecto a la persona, quien esta buscando: 'reunion' (DEFAULT,
+       * ausente) es el reencuentro EXISTENTE; 'found' (Fase D) es el reporte "lo
+       * encontré" que entra desde `mark_found`/'asking_role'. Ausente => 'reunion',
+       * asi el comportamiento y los tests previos del reencuentro quedan intactos.
+       */
+      readonly intent?: "reunion" | "found";
+      /** En 'confirm_found'/'reporting': la persona elegida (id + nombre para el eco). */
+      readonly chosen?: { readonly id: string; readonly nombre: string };
     }
   | {
       readonly flow: "search_pets";
@@ -301,9 +358,13 @@ export type ConversationState =
   // Reporte del dueno "apareci con vida": espeja el flujo delete (lista -> elige ->
   // confirma -> emite el efecto -> espera el resultado). El backend autoriza por
   // canal igual que el borrado. MEJORA FUTURA: distinguir encontrada_herida.
+  //
+  // Fase D ("pregunta primero"): antes de listar, 'asking_role' pregunta si quien
+  // escribe REGISTRO a la persona (dueno, rejoin-ea 'loading' sin cambios) o la
+  // ENCONTRO (buscador, sale hacia el flujo 'search' con intent 'found').
   | {
       readonly flow: "mark_found";
-      readonly step: "loading" | "choosing" | "confirm" | "marking";
+      readonly step: "asking_role" | "loading" | "choosing" | "confirm" | "marking";
       readonly persons?: readonly OwnedPerson[];
       readonly personId?: string;
       readonly nombre?: string;

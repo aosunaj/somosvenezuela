@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   step,
+  isGlobalCommand,
   initialState,
   BUTTON,
   type ConversationInput,
@@ -12,6 +13,8 @@ import {
   type PublicPet,
   type PublicZone,
   type StepResult,
+  roleButtons,
+  HELP,
 } from "../src/index.js";
 
 // Pruebas de la maquina de conversacion compartida (T2.1).
@@ -165,6 +168,15 @@ describe("menu / idle", () => {
     const res = step(initialState, cmd("/ayuda"));
     expect(res.state).toEqual({ flow: "idle" });
     expect(joinReplies(res)).toContain("Registrar");
+  });
+
+  // FIX D (judgment-day): la ayuda no mencionaba que se puede reportar haber
+  // encontrado a alguien que OTRA persona registro (rama ENCONTRADOR, Fase D).
+  // Sin esta linea, nadie descubria la opcion salvo tocando "Marcar como
+  // encontrada" y viendo la pregunta de rol por casualidad.
+  it("HELP menciona la capacidad de reportar a alguien que otro registro", () => {
+    expect(HELP.toLowerCase()).toContain("encontr");
+    expect(HELP.toLowerCase()).toContain("otra persona");
   });
 
   it("texto libre en idle reofrece el menu", () => {
@@ -823,6 +835,36 @@ describe("flujo buscar guiado", () => {
     expect(empty.state).toEqual({ flow: "idle" });
     expect(joinReplies(empty)).toContain("No encontramos");
   });
+
+  // FIX E (judgment-day): skipButtons() (usado en nombre/apellidos/zona/senas)
+  // SIEMPRE muestra un boton Cancelar visible, pero los reductores de esos pasos
+  // solo atendian Omitir; "Cancelar" se guardaba como si fuera el dato y el flujo
+  // avanzaba, dejando a la persona atrapada (el boton visible mentia). Esto ahora
+  // afecta TAMBIEN el camino critico de reporte "lo encontré" (reductores
+  // compartidos), asi que debe cancelar en AMBOS caminos (reencuentro y found).
+  it("'Cancelar' en el paso nombre (reencuentro, intent ausente) sale al menu", () => {
+    const started = step(initialState, text(BUTTON.buscar));
+    const cancelled = step(started.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("'Cancelar' en el paso nombre (rama ENCONTRADOR, intent 'found') sale al menu", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const asFinder = step(started.state, text("Yo lo encontré"));
+    expect(asFinder.state).toMatchObject({ flow: "search", step: "nombre", intent: "found" });
+    const cancelled = step(asFinder.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("REGRESION: un nombre normal como 'Rocio' sigue guardandose y avanzando", () => {
+    const started = step(initialState, text(BUTTON.buscar));
+    const named = step(started.state, text("Rocio"));
+    const state = named.state as Extract<ConversationState, { flow: "search" }>;
+    expect(state.step).toBe("apellidos");
+    expect(state.draft?.nombre).toBe("Rocio");
+  });
 });
 
 // ── Flujo reencuentro: el buscador elige a quien conectar ─────────────────────
@@ -1164,15 +1206,111 @@ describe("flujo borrar", () => {
   });
 });
 
-// ── Flujo rescatado (el dueno marca como encontrado con vida) ─────────────────
+// ── Flujo rescatado (Fase D: "pregunta primero" — dueno vs. encontrador) ──────
+//
+// startFlow("mark_found") YA NO lista los registros de inmediato: primero pregunta
+// quien es quien escribe respecto a la persona (dueno / encontrador). La rama
+// DUENO rejoin-ea el flujo EXISTENTE sin cambios (lista -> elige -> confirma ->
+// emite mark_found). La rama ENCONTRADOR se cubre en su propio describe (search).
 
-describe("flujo rescatado", () => {
-  it("lista mis registros -> elijo -> confirmo -> emite mark_found -> ok", () => {
+/** Arranca /rescatado y elige la rama DUENO ("Yo lo registré"). */
+function startMarkFoundAsOwner(): StepResult {
+  const started = step(initialState, text(BUTTON.rescatado));
+  return step(started.state, text("Yo lo registré"));
+}
+
+describe("flujo rescatado — pregunta primero (asking_role)", () => {
+  it("al entrar pregunta el rol, SIN emitir ningun efecto todavia", () => {
     const started = step(initialState, text(BUTTON.rescatado));
-    expect(started.state.flow).toBe("mark_found");
-    expect(started.effect).toEqual({ type: "list_my_persons" });
+    expect(started.state).toEqual({ flow: "mark_found", step: "asking_role" });
+    expect(started.effect).toBeUndefined();
+    expect(joinReplies(started).toLowerCase()).toMatch(/registraste|encontraste/);
+  });
 
-    const listed = step(started.state, listMine([synthOwnedPerson()]));
+  it("'Yo lo registré' entra a la rama DUENO: emite list_my_persons (rejoin sin cambios)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const roleChosen = step(started.state, text("Yo lo registré"));
+    expect(roleChosen.state).toEqual({ flow: "mark_found", step: "loading" });
+    expect(roleChosen.effect).toEqual({ type: "list_my_persons" });
+  });
+
+  it("'Yo lo encontré' entra a la busqueda guiada con intent 'found'", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const roleChosen = step(started.state, text("Yo lo encontré"));
+    expect(roleChosen.state).toMatchObject({ flow: "search", step: "nombre", intent: "found" });
+    expect(roleChosen.effect).toBeUndefined();
+  });
+
+  it.each(["Yo lo registré", "lo registre", "yo lo registre", "registre"])(
+    "acepta la variante natural DUENO '%s' (sin acento, minuscula)",
+    (variant) => {
+      const started = step(initialState, text(BUTTON.rescatado));
+      const roleChosen = step(started.state, text(variant));
+      expect(roleChosen.state.flow).toBe("mark_found");
+      expect((roleChosen.state as Extract<ConversationState, { flow: "mark_found" }>).step).toBe(
+        "loading",
+      );
+    },
+  );
+
+  it.each(["lo encontre", "encontre"])(
+    "acepta la variante natural ENCONTRADOR '%s' (sin acento, minuscula)",
+    (variant) => {
+      const started = step(initialState, text(BUTTON.rescatado));
+      const roleChosen = step(started.state, text(variant));
+      expect(roleChosen.state).toMatchObject({ flow: "search", intent: "found" });
+    },
+  );
+
+  it("una respuesta no reconocida RE-PIDE sin avanzar (sin default silencioso)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const invalid = step(started.state, text("no se"));
+    expect(invalid.state).toEqual({ flow: "mark_found", step: "asking_role" });
+    expect(invalid.effect).toBeUndefined();
+    expect(joinReplies(invalid).length).toBeGreaterThan(0);
+  });
+
+  // FIX B (judgment-day): asking_role no tenia escape con Cancelar. roleButtons()
+  // solo mostraba las dos opciones de rol (a diferencia de confirmButtons()/
+  // skipButtons(), que siempre incluyen Cancelar); tocar/escribir "Cancelar" caia
+  // en el re-pedido generico, dejando a la persona atrapada salvo que supiera
+  // escribir el comando /cancelar a mano.
+  it("el teclado de asking_role incluye la fila Cancelar", () => {
+    expect(roleButtons()).toContainEqual([BUTTON.cancelar]);
+  });
+
+  it("'Cancelar' en asking_role sale al menu (no queda atrapado en el loop)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const cancelled = step(started.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  // FIX A (judgment-day): "soy familiar" es AMBIGUO — un familiar puede ser quien
+  // registro a la persona desaparecida, o quien la ENCONTRO sin haber registrado a
+  // nadie. Tratarlo como DUENO desviaba a un buscador legitimo a un callejon sin
+  // salida (list_my_persons vacio -> "no encontramos registros tuyos"). Debe
+  // RE-PEDIR, igual que cualquier otra entrada no reconocida.
+  it("'soy familiar' es AMBIGUO: RE-PIDE sin avanzar (no asume dueno)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const ambiguous = step(started.state, text("soy familiar"));
+    expect(ambiguous.state).toEqual({ flow: "mark_found", step: "asking_role" });
+    expect(ambiguous.effect).toBeUndefined();
+    expect(ambiguous.effect).not.toMatchObject({ type: "list_my_persons" });
+  });
+
+  it("'familiar' (solo) tambien es AMBIGUO: RE-PIDE sin avanzar", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const ambiguous = step(started.state, text("familiar"));
+    expect(ambiguous.state).toEqual({ flow: "mark_found", step: "asking_role" });
+    expect(ambiguous.effect).toBeUndefined();
+  });
+});
+
+describe("flujo rescatado — rama DUENO (rejoin sin cambios de comportamiento)", () => {
+  it("lista mis registros -> elijo -> confirmo -> emite mark_found -> ok", () => {
+    const roleChosen = startMarkFoundAsOwner();
+    const listed = step(roleChosen.state, listMine([synthOwnedPerson()]));
     expect((listed.state as Extract<ConversationState, { flow: "mark_found" }>).step).toBe(
       "choosing",
     );
@@ -1199,8 +1337,8 @@ describe("flujo rescatado", () => {
   });
 
   it("ante un fallo (incluido 'no es el dueno') vuelve al menu con mensaje amable", () => {
-    const started = step(initialState, text(BUTTON.rescatado));
-    const listed = step(started.state, listMine([synthOwnedPerson()]));
+    const roleChosen = startMarkFoundAsOwner();
+    const listed = step(roleChosen.state, listMine([synthOwnedPerson()]));
     const chosen = step(listed.state, text("1"));
     const confirmed = step(chosen.state, text(BUTTON.confirmar));
 
@@ -1217,19 +1355,172 @@ describe("flujo rescatado", () => {
   });
 
   it("sin registros propios avisa y vuelve al menu (no pide codigos)", () => {
-    const started = step(initialState, text(BUTTON.rescatado));
-    const listed = step(started.state, listMine([]));
+    const roleChosen = startMarkFoundAsOwner();
+    const listed = step(roleChosen.state, listMine([]));
     expect(listed.state).toEqual({ flow: "idle" });
     expect(joinReplies(listed).toLowerCase()).toContain("no encontramos registros");
   });
 
   it("cancela en la confirmacion sin emitir mark_found", () => {
-    const started = step(initialState, text(BUTTON.rescatado));
-    const listed = step(started.state, listMine([synthOwnedPerson()]));
+    const roleChosen = startMarkFoundAsOwner();
+    const listed = step(roleChosen.state, listMine([synthOwnedPerson()]));
     const chosen = step(listed.state, text("1"));
     const cancelled = step(chosen.state, text(BUTTON.cancelar));
     expect(cancelled.state).toEqual({ flow: "idle" });
     expect(cancelled.effect).toBeUndefined();
+  });
+});
+
+// ── Flujo rescatado — rama ENCONTRADOR ("lo encontré", Fase D) ────────────────
+//
+// Reusa la MISMA busqueda guiada que el reencuentro (searchByName recorre nombre ->
+// apellidos -> edad -> zona -> senas -> menor), pero con intent 'found': el paso
+// 'choosing' usa un prompt distinto, retiene {id,nombre} y pasa por 'confirm_found'
+// (eco del nombre) antes de emitir `report_rescatado` (en vez de `request_reunion`).
+
+describe("flujo rescatado — rama ENCONTRADOR (intent 'found')", () => {
+  /** Arranca /rescatado, elige "Yo lo encontré" y completa la busqueda guiada. */
+  function untilFoundChoosing(query: string): StepResult {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const asFinder = step(started.state, text("Yo lo encontré"));
+    const queried = run(asFinder.state, [
+      text(query), // nombre (ya en step 'nombre')
+      text(BUTTON.omitir), // apellidos
+      text(BUTTON.omitir), // edad
+      text(BUTTON.omitir), // zona
+      text(BUTTON.omitir), // senas
+      text("no"), // menor -> adulto (dispara la busqueda)
+    ]);
+    return step(queried.state, {
+      kind: "effect_result",
+      result: { type: "search_persons", results: [synthPublicPerson({ score: 0.9 })] },
+    });
+  }
+
+  it("resultados -> 'choosing' con prompt propio (no el de reencuentro), reteniendo id+nombre", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const state = choosing.state as Extract<ConversationState, { flow: "search" }>;
+    expect(state.step).toBe("choosing");
+    expect(state.intent).toBe("found");
+    expect(state.foundCandidates).toEqual([{ id: SYNTH_PERSON_ID, nombre: "Persona Sintetica" }]);
+    // NO es el prompt de reencuentro (que habla de "conectar"/pedir permiso).
+    expect(joinReplies(choosing).toLowerCase()).not.toContain("conectar");
+  });
+
+  it("elegir un numero valido pasa a 'confirm_found' ecoando el nombre elegido", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const confirming = step(choosing.state, text("1"));
+    expect((confirming.state as Extract<ConversationState, { flow: "search" }>).step).toBe(
+      "confirm_found",
+    );
+    expect(confirming.effect).toBeUndefined();
+    expect(joinReplies(confirming)).toContain("Persona Sintetica");
+  });
+
+  it("confirmar en 'confirm_found' emite report_rescatado con SOLO el personId (sin contacto)", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const confirming = step(choosing.state, text("1"));
+    const reporting = step(confirming.state, text(BUTTON.confirmar));
+    expect(reporting.replies).toHaveLength(0);
+    const effect = reporting.effect as Extract<Effect, { type: "report_rescatado" }>;
+    expect(effect.type).toBe("report_rescatado");
+    expect(effect.personId).toBe(SYNTH_PERSON_ID);
+    expect(Object.keys(effect)).toEqual(["type", "personId"]);
+    expect((reporting.state as Extract<ConversationState, { flow: "search" }>).step).toBe(
+      "reporting",
+    );
+    expect(serializeAll(reporting)).not.toContain("contact");
+    expect(serializeAll(reporting)).not.toContain("telefono");
+  });
+
+  it("cancelar en 'choosing' (found) vuelve al menu sin emitir report_rescatado", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const cancelled = step(choosing.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("numero fuera de rango en 'choosing' (found) re-pide sin expulsar", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const out = step(choosing.state, text("5"));
+    expect(out.effect).toBeUndefined();
+    expect((out.state as Extract<ConversationState, { flow: "search" }>).step).toBe("choosing");
+    expect(joinReplies(out).toLowerCase()).toContain("no entendi");
+  });
+
+  it("cancelar en 'confirm_found' vuelve al menu sin emitir report_rescatado", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const confirming = step(choosing.state, text("1"));
+    const cancelled = step(confirming.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("una respuesta que no es confirmar/cancelar en 'confirm_found' re-pide el eco", () => {
+    const choosing = untilFoundChoosing("Maria");
+    const confirming = step(choosing.state, text("1"));
+    const again = step(confirming.state, text("que?"));
+    expect((again.state as Extract<ConversationState, { flow: "search" }>).step).toBe(
+      "confirm_found",
+    );
+    expect(again.effect).toBeUndefined();
+    expect(joinReplies(again)).toContain("Persona Sintetica");
+  });
+
+  it("sin coincidencias reusa SEARCH_NO_RESULTS (igual que el reencuentro)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const asFinder = step(started.state, text("Yo lo encontré"));
+    const queried = run(asFinder.state, [
+      text("nadie"),
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+      text("no"),
+    ]);
+    const empty = step(queried.state, {
+      kind: "effect_result",
+      result: { type: "search_persons", results: [] },
+    });
+    expect(empty.state).toEqual({ flow: "idle" });
+    expect(joinReplies(empty)).toContain("No encontramos");
+  });
+
+  it.each([
+    ["queued", "notificamos"],
+    ["human_review", "revision"],
+    ["consent_pending", "en curso"],
+    ["operator_queue", "derivado"],
+    ["failed", "no pudimos"],
+    // FIX C (judgment-day): estado dedicado para canales sin paridad HTTP (hoy,
+    // WhatsApp). Copy honesta, sin insinuar un reintento que jamas va a funcionar.
+    ["unavailable", "no esta disponible"],
+  ] as const)("resultado '%s' muestra el mensaje correspondiente y vuelve al menu", (status, expectedFragment) => {
+    const choosing = untilFoundChoosing("Maria");
+    const confirming = step(choosing.state, text("1"));
+    const reporting = step(confirming.state, text(BUTTON.confirmar));
+    const done = step(reporting.state, {
+      kind: "effect_result",
+      result: { type: "report_rescatado", status },
+    });
+    expect(done.state).toEqual({ flow: "idle" });
+    expect(joinReplies(done).toLowerCase()).toContain(expectedFragment);
+    expect(serializeAll(done)).not.toContain("telefono");
+  });
+
+  // REGRESION: el path 'reunion' (intent ausente) sigue emitiendo request_reunion,
+  // NUNCA report_rescatado. Espeja "flujo reencuentro (buscador elige)" mas arriba.
+  it("REGRESION: sin intent (reencuentro) sigue emitiendo request_reunion, no report_rescatado", () => {
+    const queried = run(initialState, searchByName("Maria"));
+    const withResults = step(queried.state, {
+      kind: "effect_result",
+      result: { type: "search_persons", results: [synthPublicPerson({ score: 0.9 })] },
+    });
+    const state = withResults.state as Extract<ConversationState, { flow: "search" }>;
+    expect(state.intent).toBeUndefined();
+    const chosen = step(withResults.state, text("1"));
+    const effect = chosen.effect as Extract<Effect, { type: "request_reunion" }>;
+    expect(effect.type).toBe("request_reunion");
   });
 });
 
@@ -1321,5 +1612,39 @@ describe("contrato de privacidad: ninguna Reply ni Effect filtra contacto", () =
     const blob = serializeAll(withResults);
     expect(blob).not.toContain(FORBIDDEN_CONTACT_ID);
     expect(blob).not.toContain(FORBIDDEN_PHONE);
+  });
+});
+
+// FIX 2 (judgment-day): `isGlobalCommand` exportado (aditivo) para que los adaptadores
+// reconozcan TODOS los comandos que la maquina atiende con prioridad en cualquier
+// estado, sin mantener su propia lista corta desincronizada de `CMD_TO_FLOW`.
+describe("isGlobalCommand (export aditivo para adaptadores)", () => {
+  it("reconoce /start, /ayuda y /cancelar", () => {
+    expect(isGlobalCommand("/start")).toBe(true);
+    expect(isGlobalCommand("/ayuda")).toBe(true);
+    expect(isGlobalCommand("/cancelar")).toBe(true);
+  });
+
+  it("reconoce los comandos que arrancan un flujo del menu (CMD_TO_FLOW)", () => {
+    for (const cmd of [
+      "/registrar",
+      "/buscar",
+      "/mascota",
+      "/registrarmascota",
+      "/borrar",
+      "/rescatado",
+      "/rescatada",
+      "/zonas",
+      "/puntos",
+      "/necesidades",
+    ]) {
+      expect(isGlobalCommand(cmd), cmd).toBe(true);
+    }
+  });
+
+  it("devuelve false para texto libre o comandos desconocidos", () => {
+    expect(isGlobalCommand("Rocío")).toBe(false);
+    expect(isGlobalCommand("/inventado")).toBe(false);
+    expect(isGlobalCommand("")).toBe(false);
   });
 });

@@ -540,14 +540,17 @@ describe("borrado seguro por canal (elige de TUS registros, sin pegar codigos)",
   });
 });
 
+// Fase D "pregunta primero" (core, compartida con Telegram): /rescatado ahora
+// pregunta el ROL antes de listar. "Yo lo registré" (dueno) rejoin-ea el flujo
+// EXISTENTE sin cambios de comportamiento.
 describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)", () => {
   const SYNTH_ID = "11111111-1111-4111-8111-111111111111";
 
-  it("lista mis registros, elijo el 1 y confirmo: llama a markFoundByChannel con id y canal", async () => {
+  it("pregunta el rol; elijo dueno, listo mis registros, elijo el 1 y confirmo: llama a markFoundByChannel con id y canal", async () => {
     const backend = new FakeBackend({ myPersonsResults: [ownedPersonFixture()] });
     const { deps, transport, sessions } = makeDeps(backend);
 
-    await send(deps, WA, BUTTON.rescatado, "1", BUTTON.confirmar);
+    await send(deps, WA, BUTTON.rescatado, BUTTON.roleOwner, "1", BUTTON.confirmar);
 
     expect(backend.listMyPersonsCalls).toHaveLength(1);
     expect(backend.markFoundCalls).toHaveLength(1);
@@ -565,7 +568,7 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
     const backend = new FakeBackend({ myPersonsResults: [] });
     const { deps, transport } = makeDeps(backend);
 
-    await send(deps, WA, BUTTON.rescatado);
+    await send(deps, WA, BUTTON.rescatado, BUTTON.roleOwner);
 
     expect(backend.listMyPersonsCalls).toHaveLength(1);
     expect(backend.markFoundCalls).toHaveLength(0);
@@ -576,13 +579,60 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
     const backend = new FakeBackend({ myPersonsResults: [ownedPersonFixture()], markFoundNotOwner: true });
     const { deps, transport } = makeDeps(backend);
 
-    await send(deps, WA, BUTTON.rescatado, "1", BUTTON.confirmar);
+    await send(deps, WA, BUTTON.rescatado, BUTTON.roleOwner, "1", BUTTON.confirmar);
 
     expect(backend.markFoundCalls).toHaveLength(1);
     const conversation = transport.allText();
     expect(conversation).toContain("No pudimos marcar el registro");
     expect(conversation).not.toContain("403");
     expect(conversation).not.toContain("dueno");
+  });
+});
+
+// Fase D "lo encontré" (core, compartida con Telegram): WhatsApp corre la MISMA
+// maquina, asi que un usuario puede llegar a emitir `report_rescatado` (rescatado ->
+// "Yo lo encontré" -> busqueda -> elegir -> confirmar). El cliente HTTP de WhatsApp
+// (Modelo B) todavia NO tiene paridad con el de Telegram para este reporte (ver
+// ports.ts); el efecto se resuelve 'unavailable' de forma SEGURA (nunca crashea,
+// nunca deja a la persona colgada) hasta que se sume esa paridad HTTP.
+//
+// FIX C (judgment-day): este canal NUNCA va a lograr procesar el reporte (no hay
+// paridad HTTP), asi que decirle "intentalo de nuevo" (FOUND_FAILED, pensado para
+// un fallo transitorio real) es enganoso para un reporte de vida-o-muerte. El
+// estado dedicado 'unavailable' muestra una copy honesta ("no disponible por este
+// canal por ahora"), sin insinuar un reintento que jamas va a funcionar.
+describe("rama ENCONTRADOR (Fase D): sin paridad HTTP aun, resuelve 'unavailable' de forma segura", () => {
+  it("no crashea: responde la copy honesta de 'no disponible por este canal', no la de reintentar", async () => {
+    const backend = new FakeBackend({
+      searchResults: [publicPersonFixture({ nombre: "Jose Sintetico" })],
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await expect(
+      send(
+        deps,
+        WA,
+        BUTTON.rescatado,
+        BUTTON.roleFinder,
+        "Jose",
+        BUTTON.omitir,
+        BUTTON.omitir,
+        BUTTON.omitir,
+        BUTTON.omitir,
+        "No",
+        "1",
+        BUTTON.confirmar,
+      ),
+    ).resolves.toBeUndefined();
+
+    const out = transport.allText().toLowerCase();
+    expect(out).toContain("no esta disponible");
+    expect(out).toContain("canal");
+    // NO debe sugerir que reintentar puede funcionar: en WhatsApp esto nunca va a
+    // procesarse (sin paridad HTTP), asi que la copy de "intentalo de nuevo" es
+    // enganosa para un reporte de vida-o-muerte.
+    expect(out).not.toContain("no pudimos");
+    expect(out).not.toContain("intentalo de nuevo");
   });
 });
 

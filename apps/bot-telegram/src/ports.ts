@@ -6,6 +6,7 @@ import type {
   PublicPet,
   PublicZone,
 } from "core";
+import type { InlineButton } from "core/menu";
 
 // Puertos (interfaces inyectables) del adaptador de Telegram.
 //
@@ -19,12 +20,20 @@ import type {
 // ── Transporte hacia Telegram ────────────────────────────────────────────────
 
 /**
- * Transporte de salida hacia Telegram. Una sola operacion: enviar un mensaje a
- * un chat, opcionalmente con un teclado de botones (matriz de filas de etiquetas,
- * tal como la entrega la maquina en `Reply.buttons`).
+ * Transporte de salida hacia Telegram. Dos formas de teclado, un contrato claro:
  *
- * NUNCA debe transportar dato de contacto (telefono, contact_id) de otra persona:
- * el `text` proviene de la maquina, que solo formatea la vista publica.
+ *  - `sendMessage`: mensaje con (opcional) REPLY keyboard — la matriz de filas de
+ *    etiquetas que entrega la maquina en `Reply.buttons`. Lo usan TODOS los flujos
+ *    de texto (registrar/buscar/confirmar...): NO se tocan en esta fase.
+ *  - `sendInlineKeyboard`: mensaje con teclado INLINE (botones con `callback_data`).
+ *    Lo usa el menu principal M-1 (`menuInlineButtons()` de core). Telegram entrega
+ *    el toque como un `callback_query`, no como texto.
+ *  - `answerCallbackQuery`: acuse (ACK) del `callback_query`; apaga el icono de carga
+ *    del boton inline. Se llama SIEMPRE que llega un callback (aunque sea desconocido)
+ *    para no dejar el spinner girando (invariante: nunca colgado).
+ *
+ * NUNCA transporta dato de contacto (telefono, contact_id) de otra persona: el `text`
+ * proviene de la maquina/menu, que solo formatea la vista publica.
  */
 export interface TelegramTransport {
   sendMessage(
@@ -32,6 +41,22 @@ export interface TelegramTransport {
     text: string,
     buttons?: readonly (readonly string[])[],
   ): Promise<void>;
+  /**
+   * Envia un mensaje con teclado INLINE. Cada boton lleva un `callbackData` que
+   * Telegram devuelve en el `callback_query` cuando el usuario lo toca. Las filas
+   * espejan lo que produce `menuInlineButtons()` de core (`InlineButton[][]`).
+   */
+  sendInlineKeyboard(
+    chatId: number,
+    text: string,
+    rows: readonly (readonly InlineButton[])[],
+  ): Promise<void>;
+  /**
+   * Acusa recibo de un `callback_query` (apaga el spinner del boton inline). El `text`
+   * opcional muestra un aviso breve. Best-effort desde la vista del llamador: si falla,
+   * el flujo sigue (el icono de carga se apaga solo tras unos segundos).
+   */
+  answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void>;
 }
 
 // ── Cliente del backend (spec 01) ────────────────────────────────────────────

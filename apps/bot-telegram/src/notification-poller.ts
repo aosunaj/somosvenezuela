@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fetchWithTimeout, resolveTimeoutMs } from "./fetch-with-timeout.js";
 
 // Entrega de notificaciones por el canal del usuario (Capa 2: reunir familias).
 //
@@ -228,10 +229,17 @@ export async function runNotificationPoller(
 export class HttpNotificationsClient implements NotificationsClient {
   readonly #baseUrl: string;
   readonly #serviceToken: string;
+  readonly #timeoutMs: number;
 
-  constructor(baseUrl: string, serviceToken: string) {
+  constructor(baseUrl: string, serviceToken: string, timeoutMs?: number) {
     this.#baseUrl = baseUrl.replace(/\/+$/, "");
     this.#serviceToken = serviceToken;
+    // Timeout de red para las llamadas al backend de notificaciones. Sin esto, un
+    // fetch colgado (backend en cold start) bloquea el `for(;;)` de
+    // `runNotificationPoller` y detiene TODA la entrega de "estoy vivo" y demas
+    // notificaciones hasta que el proceso se reinicie. Por defecto se resuelve del
+    // entorno (BACKEND_TIMEOUT_MS); inyectable para tests.
+    this.#timeoutMs = timeoutMs ?? resolveTimeoutMs();
   }
 
   async fetchPending(): Promise<readonly PendingNotification[]> {
@@ -239,10 +247,14 @@ export class HttpNotificationsClient implements NotificationsClient {
     // no recibimos chat_id de otra plataforma (guardrail #1). El filtro client-side
     // de abajo queda como defensa en profundidad.
     const query = new URLSearchParams({ plataforma: PLATAFORMA });
-    const res = await fetch(`${this.#baseUrl}/notifications/pending?${query.toString()}`, {
-      method: "GET",
-      headers: { "x-service-token": this.#serviceToken },
-    });
+    const res = await fetchWithTimeout(
+      `${this.#baseUrl}/notifications/pending?${query.toString()}`,
+      {
+        method: "GET",
+        headers: { "x-service-token": this.#serviceToken },
+      },
+      this.#timeoutMs,
+    );
     if (!res.ok) {
       throw new Error(`GET /notifications/pending fallo con estado ${res.status}`);
     }
@@ -252,12 +264,13 @@ export class HttpNotificationsClient implements NotificationsClient {
   }
 
   async markSent(id: string): Promise<void> {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${this.#baseUrl}/notifications/${encodeURIComponent(id)}/sent`,
       {
         method: "POST",
         headers: { "x-service-token": this.#serviceToken },
       },
+      this.#timeoutMs,
     );
     if (!res.ok) {
       throw new Error(`POST /notifications/:id/sent fallo con estado ${res.status}`);

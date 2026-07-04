@@ -3,10 +3,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { loadDotenvIfPresent } from "./load-dotenv.js";
+import { fetchWithTimeout, resolveLongPollTimeoutMs } from "./fetch-with-timeout.js";
 import { HttpTelegramTransport } from "./http-telegram-transport.js";
 import { HttpBackendClient } from "./http-backend-client.js";
 import { InMemorySessionStore } from "./session-store.js";
+import { ChatLock, UpdateDeduplicator } from "./update-guards.js";
+import { buildSetWebhookBody } from "./webhook-config.js";
 import { handleUpdate, type UpdateDeps } from "./handle-update.js";
+import { createClaudeNluClient, type ClaudeNluClient } from "ai";
 import { getUpdatesResponseSchema } from "./telegram-types.js";
 import {
   DEFAULT_POLL_INTERVAL_MS,
@@ -63,6 +67,15 @@ const envSchema = z.object({
     .max(256)
     .regex(/^[A-Za-z0-9_-]+$/, "solo admite A-Za-z0-9_- (requisito de secret_token de Telegram)")
     .optional(),
+  // Fase C (IA/NLU) — TODAS OPCIONALES (fail-open). Sin ANTHROPIC_API_KEY la IA queda
+  // DESACTIVADA y el bot funciona EXACTAMENTE como hoy. La clave NUNCA se imprime.
+  ANTHROPIC_API_KEY: z.string().min(1).optional(),
+  // Modelo clasificador (por defecto lo elige el cliente de `ai`, Haiku 4.5).
+  AI_MODEL: z.string().min(1).optional(),
+  // Presupuesto por peticion en ms (timeout corto: la IA nunca cuelga el bot).
+  AI_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
+  // Umbral de confianza minimo para confiar en la sugerencia (0..1).
+  AI_CONFIDENCE_MIN: z.coerce.number().min(0).max(1).optional(),
 });
 
 interface Env {
@@ -75,6 +88,14 @@ interface Env {
   /** URL publica del propio bot (sin barra final). Si existe, corremos en modo webhook. */
   readonly publicUrl?: string;
   readonly webhookSecret?: string;
+  /** Clave de la API de Anthropic para la NLU. Ausente => IA desactivada (fail-open). */
+  readonly anthropicApiKey?: string;
+  /** Modelo clasificador opcional (override del default del cliente de `ai`). */
+  readonly aiModel?: string;
+  /** Presupuesto por peticion de la NLU en ms (timeout corto). */
+  readonly aiTimeoutMs?: number;
+  /** Umbral de confianza minimo (0..1) para confiar en la sugerencia. */
+  readonly aiConfidenceMin?: number;
 }
 
 function loadEnv(): Env {
@@ -113,7 +134,34 @@ function loadEnv(): Env {
     ...(parsed.data.BOT_BACKEND_SECRET !== undefined ? { botSecret: parsed.data.BOT_BACKEND_SECRET } : {}),
     ...(publicUrlRaw !== undefined ? { publicUrl: publicUrlRaw.replace(/\/+$/, "") } : {}),
     ...(parsed.data.WEBHOOK_SECRET !== undefined ? { webhookSecret: parsed.data.WEBHOOK_SECRET } : {}),
+    ...(parsed.data.ANTHROPIC_API_KEY !== undefined ? { anthropicApiKey: parsed.data.ANTHROPIC_API_KEY } : {}),
+    ...(parsed.data.AI_MODEL !== undefined ? { aiModel: parsed.data.AI_MODEL } : {}),
+    ...(parsed.data.AI_TIMEOUT_MS !== undefined ? { aiTimeoutMs: parsed.data.AI_TIMEOUT_MS } : {}),
+    ...(parsed.data.AI_CONFIDENCE_MIN !== undefined ? { aiConfidenceMin: parsed.data.AI_CONFIDENCE_MIN } : {}),
   };
+}
+
+/**
+ * Construye el cliente NLU si hay clave; si no, devuelve null (IA desactivada). La
+ * clave NUNCA se imprime; solo confirmamos el estado (activada/desactivada).
+ *
+ * ASYNC (FIX 1, judgment-day): `createClaudeNluClient` importa `@anthropic-ai/sdk`
+ * de forma DINAMICA (solo cuando de verdad hay clave), asi que devuelve una
+ * promesa. La esperamos aqui para que el SDK solo se cargue cuando la IA esta
+ * realmente activada.
+ */
+async function buildNluClient(env: Env): Promise<ClaudeNluClient | null> {
+  if (env.anthropicApiKey === undefined) {
+    console.log("[bot-telegram] IA (NLU) desactivada (sin ANTHROPIC_API_KEY): flujo clasico.");
+    return null;
+  }
+  const client = await createClaudeNluClient({
+    apiKey: env.anthropicApiKey,
+    ...(env.aiModel !== undefined ? { model: env.aiModel } : {}),
+    ...(env.aiTimeoutMs !== undefined ? { timeoutMs: env.aiTimeoutMs } : {}),
+  });
+  console.log("[bot-telegram] IA (NLU) activada: el bot entendera lenguaje natural.");
+  return client;
 }
 
 // ── Constantes de Telegram ────────────────────────────────────────────────────
@@ -123,6 +171,13 @@ const TELEGRAM_API_BASE = "https://api.telegram.org";
 const WEBHOOK_PATH = "/telegram/webhook";
 /** Segundos de espera del long poll en cada getUpdates (lado servidor). */
 const LONG_POLL_TIMEOUT_SECONDS = 30;
+/**
+ * Timeout de RED (cliente) para `getUpdates`. Debe ser MAYOR que el propio long-poll
+ * (arriba): si usaramos el timeout corto por defecto (pensado para llamadas breves),
+ * cortariamos el poll legitimo en cada ciclo, no solo ante un fallo real de red.
+ * Derivado de la constante del long-poll (nunca un numero suelto).
+ */
+const GET_UPDATES_TIMEOUT_MS = resolveLongPollTimeoutMs(LONG_POLL_TIMEOUT_SECONDS);
 /** Tope de tamaño del cuerpo de un POST de webhook (defensa simple ante abuso). */
 const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 
@@ -131,22 +186,18 @@ const MAX_WEBHOOK_BODY_BYTES = 1_000_000;
 /**
  * Registra el webhook en Telegram apuntando a nuestra URL publica. `secret_token`
  * hace que Telegram incluya ese valor en el header de cada POST, que validamos.
- * `drop_pending_updates` descarta la cola acumulada mientras el bot estuvo caido
- * (arranque limpio). Si falla, propagamos para que el arranque avise claro.
+ * El cuerpo usa `drop_pending_updates:false` (ver buildSetWebhookBody): NO descartamos
+ * la cola, para no perder el /start que despierta al servicio dormido. Si falla,
+ * propagamos para que el arranque avise claro.
  */
 async function configureWebhook(
   token: string,
   url: string,
   secret: string | undefined,
 ): Promise<void> {
-  const body: Record<string, unknown> = {
-    url,
-    allowed_updates: ["message"],
-    drop_pending_updates: true,
-  };
-  if (secret !== undefined) body["secret_token"] = secret;
+  const body = buildSetWebhookBody(url, secret);
 
-  const res = await fetch(`${TELEGRAM_API_BASE}/bot${token}/setWebhook`, {
+  const res = await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${token}/setWebhook`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -169,7 +220,7 @@ async function configureWebhook(
 
 /** Elimina el webhook (modo local: getUpdates da 409 si hay uno activo). */
 async function deleteWebhook(token: string): Promise<void> {
-  await fetch(`${TELEGRAM_API_BASE}/bot${token}/deleteWebhook`, { method: "POST" });
+  await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${token}/deleteWebhook`, { method: "POST" });
 }
 
 /**
@@ -278,11 +329,18 @@ async function runPolling(token: string, deps: UpdateDeps): Promise<void> {
 
   for (;;) {
     try {
-      const res = await fetch(getUpdatesUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ offset, timeout: LONG_POLL_TIMEOUT_SECONDS }),
-      });
+      // OJO: el timeout de RED aqui es GET_UPDATES_TIMEOUT_MS (mayor que el long-poll
+      // del lado servidor), NUNCA el default corto: cortaria el poll legitimo en cada
+      // ciclo en vez de solo ante un fallo real de red.
+      const res = await fetchWithTimeout(
+        getUpdatesUrl,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ offset, timeout: LONG_POLL_TIMEOUT_SECONDS }),
+        },
+        GET_UPDATES_TIMEOUT_MS,
+      );
       if (!res.ok) {
         // No incluimos el cuerpo (podria reflejar la URL con token).
         throw new Error(`getUpdates fallo con estado ${res.status}`);
@@ -372,10 +430,26 @@ async function main(): Promise<void> {
   const env = loadEnv();
 
   const transport = new HttpTelegramTransport(env.telegramBotToken);
+  // Fase C: cliente NLU OPCIONAL. null => IA desactivada (bot identico al de hoy).
+  const nluClient = await buildNluClient(env);
   const deps: UpdateDeps = {
     transport,
     backend: new HttpBackendClient(env.backendUrl, env.botSecret),
     sessions: new InMemorySessionStore(),
+    // A3 — guardas de robustez (un solo proceso): idempotencia por update_id y lock por
+    // chat. Compartidas para toda la vida del proceso (como el InMemorySessionStore).
+    dedup: new UpdateDeduplicator(),
+    locks: new ChatLock(),
+    // La IA se inyecta SOLO si hay cliente; el timeout/umbral viajan si se configuraron.
+    ...(nluClient !== null
+      ? {
+          ai: {
+            client: nluClient,
+            ...(env.aiTimeoutMs !== undefined ? { timeoutMs: env.aiTimeoutMs } : {}),
+            ...(env.aiConfidenceMin !== undefined ? { confidenceMin: env.aiConfidenceMin } : {}),
+          },
+        }
+      : {}),
   };
 
   if (env.publicUrl !== undefined) {

@@ -1,4 +1,5 @@
 import type { OwnedPerson, PublicNeed, PublicZone } from "core";
+import type { InlineButton } from "core/menu";
 import {
   NotOwnerError,
   type ActiveRelayInfo,
@@ -34,15 +35,67 @@ export interface SentMessage {
   readonly buttons?: readonly (readonly string[])[];
 }
 
+/** Registro de un envio con teclado INLINE (para asertar la estructura de botones). */
+export interface SentInline {
+  readonly chatId: number;
+  readonly text: string;
+  readonly rows: readonly (readonly InlineButton[])[];
+}
+
+/** Opciones de `FakeTransport` para simular fallos de red del transporte real. */
+export interface FakeTransportOptions {
+  /**
+   * Si esta definido, `sendMessage` LANZA (en vez de entregar) exactamente en la
+   * llamada numero `throwOnCall` (1-indexada). Simula un `sendMessage` real que
+   * revienta a mitad del flujo (timeout de `fetchWithTimeout` o `!res.ok` de
+   * Telegram), para probar la red de seguridad de `processUpdate`.
+   */
+  readonly throwOnCall?: number;
+}
+
 export class FakeTransport implements TelegramTransport {
   readonly sent: SentMessage[] = [];
+  /** Envios con teclado inline (ademas se reflejan en `sent` para allText/forChat). */
+  readonly inlineSent: SentInline[] = [];
+  /** callback_query_id de cada answerCallbackQuery (para asertar el ACK del spinner). */
+  readonly answeredCallbacks: string[] = [];
+  #callCount = 0;
+  readonly #opts: FakeTransportOptions;
+
+  constructor(opts: FakeTransportOptions = {}) {
+    this.#opts = opts;
+  }
 
   async sendMessage(
     chatId: number,
     text: string,
     buttons?: readonly (readonly string[])[],
   ): Promise<void> {
+    this.#callCount += 1;
+    if (this.#opts.throwOnCall === this.#callCount) {
+      throw new Error("fallo de red (sintetico): sendMessage no entrego el mensaje");
+    }
     this.sent.push(buttons === undefined ? { chatId, text } : { chatId, text, buttons });
+  }
+
+  async sendInlineKeyboard(
+    chatId: number,
+    text: string,
+    rows: readonly (readonly InlineButton[])[],
+  ): Promise<void> {
+    this.#callCount += 1;
+    if (this.#opts.throwOnCall === this.#callCount) {
+      throw new Error("fallo de red (sintetico): sendInlineKeyboard no entrego el mensaje");
+    }
+    // Un envio inline TAMBIEN es un mensaje visible: lo reflejamos en `sent` para que
+    // allText()/forChat() y el contador de la red de seguridad lo cuenten como respuesta.
+    this.sent.push({ chatId, text });
+    this.inlineSent.push({ chatId, text, rows });
+  }
+
+  async answerCallbackQuery(callbackQueryId: string, _text?: string): Promise<void> {
+    // El ACK NO es un mensaje al usuario: NO cuenta como respuesta (no va a `sent`).
+    this.answeredCallbacks.push(callbackQueryId);
   }
 
   /** Todo el texto enviado, concatenado (util para asserts de privacidad). */

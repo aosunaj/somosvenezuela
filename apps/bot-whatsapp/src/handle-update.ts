@@ -350,6 +350,18 @@ async function executeEffect(
         return { type: "request_reunion", status: "failed" };
       }
     }
+    case "report_rescatado": {
+      // Fase D ("lo encontré"): la maquina compartida puede emitir este efecto para
+      // CUALQUIER adaptador (WhatsApp corre la MISMA maquina que Telegram). El cliente
+      // HTTP de WhatsApp (Modelo B) todavia NO tiene paridad con el de Telegram para
+      // POST /rescatado (ver ports.ts, BackendClient no expone `reportRescatado` aqui).
+      // Resolvemos 'unavailable' de forma SEGURA (nunca lanzamos, nunca colgamos a la
+      // persona): a diferencia de 'failed' (fallo transitorio real, donde reintentar
+      // SI puede funcionar), este canal NUNCA va a procesar el reporte hoy, asi que
+      // el mensaje debe ser honesto en vez de invitar a un reintento enganoso
+      // (judgment-day FIX C). Paridad HTTP real queda para un follow-up dedicado.
+      return { type: "report_rescatado", status: "unavailable" };
+    }
   }
 }
 

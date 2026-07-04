@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  HttpNotificationsClient,
   pollOnce,
   type MessageSender,
   type NotificationsClient,
@@ -188,5 +189,75 @@ describe("pollOnce", () => {
     expect(client.marked).toEqual(["n1"]);
     expect(second).toEqual({ delivered: 1, skipped: 0, failed: 0 });
     expect(deliveredUnmarked.has("n1")).toBe(false);
+  });
+});
+
+// FIX 2 (judgment-day): HttpNotificationsClient usaba `fetch` crudo (sin timeout) en
+// `fetchPending`/`markSent`. Un backend en cold start dejaba la peticion colgada hasta
+// el default de undici (~300s), congelando el `for(;;)` de `runNotificationPoller` y
+// deteniendo TODA la entrega de notificaciones (incluidas las de "estoy vivo").
+
+/**
+ * `fetch` sintetico que NUNCA resuelve por si mismo pero SI respeta la senal de
+ * aborto: cuando el `AbortSignal` dispara (timeout), la promesa se rechaza. Simula
+ * un backend en cold start que deja la peticion colgada hasta que el timeout corta.
+ */
+function makeHangingFetch(): typeof globalThis.fetch {
+  return ((_input: unknown, init?: { signal?: AbortSignal }) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal === undefined) return;
+      if (signal.aborted) {
+        reject(signal.reason ?? new Error("aborted"));
+        return;
+      }
+      signal.addEventListener("abort", () => {
+        reject(signal.reason ?? new Error("aborted"));
+      });
+    }) as unknown) as typeof globalThis.fetch;
+}
+
+/** Ejecuta `fn` con un `global.fetch` reemplazado y lo restaura al terminar. */
+async function withFetch(
+  fake: typeof globalThis.fetch,
+  fn: () => Promise<void>,
+): Promise<void> {
+  const original = globalThis.fetch;
+  globalThis.fetch = fake;
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+describe("HttpNotificationsClient: timeout de red (nunca colgado)", () => {
+  it("fetchPending aborta y rechaza en vez de colgarse indefinidamente", async () => {
+    const client = new HttpNotificationsClient("https://backend.test", "svc-token", 5);
+    await withFetch(makeHangingFetch(), async () => {
+      await expect(client.fetchPending()).rejects.toThrow();
+    });
+  });
+
+  it("markSent aborta y rechaza en vez de colgarse indefinidamente", async () => {
+    const client = new HttpNotificationsClient("https://backend.test", "svc-token", 5);
+    await withFetch(makeHangingFetch(), async () => {
+      await expect(client.markSent("n1")).rejects.toThrow();
+    });
+  });
+
+  it("un fetchPending colgado NO bloquea el ciclo: pollOnce se degrada y el loop sigue", async () => {
+    // Cliente REAL (no el fake de arriba) con timeout corto: prueba que la capa de
+    // red completa (HttpNotificationsClient + fetchWithTimeout) no cuelga el ciclo
+    // de pollOnce, que ya sabe degradarse ante un fetchPending que lanza.
+    const client = new HttpNotificationsClient("https://backend.test", "svc-token", 5);
+    const sender = new FakeSender();
+
+    await withFetch(makeHangingFetch(), async () => {
+      const outcome = await pollOnce(client, sender, silentLogger);
+      // Se degrada en silencio (sin PII) y deja el ciclo listo para el siguiente:
+      // el loop de runNotificationPoller puede continuar en la proxima iteracion.
+      expect(outcome).toEqual({ delivered: 0, skipped: 0, failed: 0 });
+    });
   });
 });

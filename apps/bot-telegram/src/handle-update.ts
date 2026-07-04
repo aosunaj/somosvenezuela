@@ -1,25 +1,33 @@
 import {
   initialState,
+  isGlobalCommand,
+  isTrivialInput,
   step,
+  RESCUE,
   type ConversationInput,
   type ConversationState,
   type Effect,
   type EffectResult,
-  type Reply,
   type StepResult,
 } from "core";
 import { scanRelayContent } from "core/utils/scanRelayContent";
+import { detectDomainFromText, initialUnifiedEntryState } from "core/unified-entry";
+import { sendReplies } from "./send-replies.js";
 import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
   BackendClient,
   ChannelIdentity,
-  RescatadoStatus,
   ReunionConsentStatus,
   SessionStore,
   TelegramTransport,
 } from "./ports.js";
 import { handleMenuCallbackQuery } from "./handlers/menu.js";
-import { handleUnifiedEntryUpdate } from "./handlers/unified-entry.js";
+import {
+  handleUnifiedEntryUpdate,
+  type UnifiedEntryAiDeps,
+  type UnifiedEntryHandlerDeps,
+} from "./handlers/unified-entry.js";
+import type { ChatLock, UpdateDeduplicator } from "./update-guards.js";
 
 /** Plataforma fija de este adaptador (el backend la usa para el vinculo del canal). */
 const PLATAFORMA = "telegram" as const;
@@ -48,6 +56,62 @@ export interface UpdateDeps {
   readonly transport: TelegramTransport;
   readonly backend: BackendClient;
   readonly sessions: SessionStore;
+  /**
+   * A3: dedup por update_id (opcional; se inyecta en produccion). Ausente => sin
+   * filtrado (comportamiento previo), util para tests que no lo ejercitan.
+   */
+  readonly dedup?: UpdateDeduplicator;
+  /** A3: lock por chatId para serializar escrituras del mismo chat (opcional). */
+  readonly locks?: ChatLock;
+  /**
+   * Fase C: capa de IA (NLU) OPCIONAL. Ausente o con `client: null` → la IA queda
+   * desactivada y el bot se comporta EXACTAMENTE como hoy (fail-open). Cuando hay
+   * cliente, el flujo unificado propone intencion/entidades para confirmacion humana.
+   */
+  readonly ai?: UnifiedEntryAiDeps;
+}
+
+/**
+ * Arma las deps del handler unificado a partir de las deps del orquestador. El
+ * backend se adapta a las lecturas que el handler necesita (busquedas que degradan a
+ * lista vacia; suscripcion al caso). La capa de IA se propaga si esta configurada.
+ */
+function unifiedEntryDeps(deps: UpdateDeps): UnifiedEntryHandlerDeps {
+  return {
+    transport: deps.transport,
+    sessions: deps.sessions as {
+      get(chatId: number): unknown;
+      set(chatId: number, state: unknown): void;
+    },
+    backend: {
+      searchPersonsUnified: async (query: string) => {
+        try {
+          return await deps.backend.searchPersons(query);
+        } catch {
+          return [];
+        }
+      },
+      searchPetsUnified: async (query: string) => {
+        try {
+          return await deps.backend.searchPets(query);
+        } catch {
+          return [];
+        }
+      },
+      subscribeToCase: async (_caseId: string, _domain: string) => ({ ok: true }),
+    },
+    ...(deps.ai !== undefined ? { ai: deps.ai } : {}),
+  };
+}
+
+/** True si la sesion esta en el menu/idle (no hay flujo activo). */
+function isIdleSession(state: unknown): boolean {
+  return (
+    state === undefined ||
+    (typeof state === "object" &&
+      state !== null &&
+      (state as Record<string, unknown>)["flow"] === "idle")
+  );
 }
 
 // Mensaje amable ante un fallo de busqueda (no filtra detalles internos).
@@ -92,21 +156,6 @@ const REUNION_NOTHING_PENDING =
 const REUNION_CONSENT_FAILED =
   "No pudimos registrar tu respuesta ahora mismo. Por favor, intentalo de nuevo en un momento.";
 
-// RESCATADO: /reportar_rescatado <personId> — el BUSCADOR reporta haber encontrado a alguien.
-const RESCATADO_QUEUED =
-  "Gracias. Notificamos a quien registro a esa persona para que confirme el reencuentro. " +
-  "Si aceptan, les pondremos en contacto.";
-const RESCATADO_HUMAN_REVIEW =
-  "El caso requiere revision de nuestro equipo. Nos pondremos en contacto pronto. Gracias.";
-const RESCATADO_CONSENT_PENDING =
-  "Ya hay una solicitud de reencuentro en curso para esa persona. Espera la respuesta.";
-const RESCATADO_OPERATOR_QUEUE =
-  "El caso fue derivado a nuestro equipo. Nos pondremos en contacto pronto.";
-const RESCATADO_FAILED =
-  "No pudimos procesar el reporte ahora mismo. Por favor, intentalo de nuevo en un momento.";
-const RESCATADO_NO_PERSON_ID =
-  "Por favor, indicame el codigo de la persona. Ejemplo: /reportar_rescatado <codigo>";
-
 // Mensajes del relay (espanol neutral, guardrail #1: sin datos de la otra parte).
 const RELAY_FORWARDED = "Mensaje enviado.";
 const RELAY_CLOSED_SELF =
@@ -124,10 +173,189 @@ const RELAY_REVEAL_FAILED =
   "No pudimos procesar tu solicitud ahora mismo. Por favor, intentalo de nuevo en un momento.";
 
 /**
- * Procesa un update crudo de Telegram de principio a fin. No lanza ante updates
- * raros (los ignora) ni ante fallos del backend (responde un mensaje amable).
+ * Punto de entrada del adaptador. Aplica dos guardas de robustez (A3) ANTES de procesar:
+ *  1. Idempotencia por update_id: descarta reintentos del mismo update (sin reprocesar
+ *     efectos). El chequeo es SINCRONO para ser seguro ante reintentos concurrentes de
+ *     Telegram tras un cold start.
+ *  2. Lock por chatId: serializa el procesamiento del mismo chat para que un doble-tap de
+ *     "Confirmar" no dispare dos escrituras (doble create).
+ * Ambas guardas son opcionales: si no se inyectan (tests), el comportamiento es el previo.
+ *
+ * FIX 1 (judgment-day, invariante de Fase B): el ACK de un callback_query (apaga el
+ * spinner del boton) se manda AQUI, ANTES del ChatLock. Antes de este fix, el ACK vivia
+ * dentro de `handleMenuCallbackQuery`, que corre DENTRO de `processUpdate`, que corre
+ * DENTRO de `locks.run(chatId, ...)`: si el mismo chat tenia una tarea LENTA en curso
+ * (busqueda/registro con cold start ~30s), el callback quedaba encolado detras del lock
+ * y el spinner giraba hasta que esa tarea terminara. El ACK es rapido, idempotente y NO
+ * depende del estado de la conversacion: no hay razon para serializarlo con el resto del
+ * chat. El DESPACHO del callback (que efecto dispara, que responde) SI sigue dentro del
+ * lock (mas abajo, en `dispatch` -> `handleMenuCallbackQuery`), porque eso si puede
+ * escribir estado y necesita la misma exclusion mutua que el resto de los updates.
  */
 export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promise<void> {
+  const updateId = extractUpdateId(rawUpdate);
+  if (deps.dedup !== undefined && updateId !== null && !deps.dedup.markIfNew(updateId)) {
+    // Update ya procesado (reintento de Telegram): se descarta sin reprocesar efectos.
+    return;
+  }
+
+  // ACK temprano del callback_query (ver FIX 1 arriba): fuera del lock, best-effort. Si
+  // falla aqui, `handleMenuCallbackQuery` (dentro del lock, mas abajo) lo reintenta, asi
+  // el spinner igual se apaga tarde o temprano.
+  const earlyCallbackQueryId = extractCallbackQueryId(rawUpdate);
+  let ackedEarly = false;
+  if (earlyCallbackQueryId !== null) {
+    try {
+      await deps.transport.answerCallbackQuery(earlyCallbackQueryId);
+      ackedEarly = true;
+    } catch {
+      // Best-effort: el reintento (no condicionado a `ackedEarly`) sigue mas abajo.
+    }
+  }
+
+  const chatId = rescueChatId(rawUpdate);
+  if (deps.locks !== undefined && chatId !== null) {
+    await deps.locks.run(chatId, () => processUpdate(rawUpdate, deps, ackedEarly));
+    return;
+  }
+  await processUpdate(rawUpdate, deps, ackedEarly);
+}
+
+/** Extrae el `update_id` de cualquier update saneado (para la dedup). */
+function extractUpdateId(rawUpdate: unknown): number | null {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  return parsed.success ? parsed.data.update_id : null;
+}
+
+/**
+ * Extrae el `id` del `callback_query` de un update saneado, o `null` si el update no
+ * trae uno (o si le falta el `id`; FIX 4 hace el saneo tolerante ante esa forma rara).
+ */
+function extractCallbackQueryId(rawUpdate: unknown): string | null {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  if (!parsed.success) return null;
+  return parsed.data.callback_query?.id ?? null;
+}
+
+/**
+ * Procesa un update envolviendo el despacho con una RED DE SEGURIDAD final: si el update
+ * trae contenido real de un chat de usuario y, tras procesarlo, NO se emitio ninguna
+ * respuesta, envia un mensaje de rescate para no dejar a la persona colgada. Los updates
+ * legitimamente ignorables (sin `message`) no disparan el rescate.
+ *
+ * `ackedEarly` (FIX 1): true si `handleUpdate` ya mando el ACK del callback_query ANTES
+ * del ChatLock. Se propaga a `dispatch` para que `handleMenuCallbackQuery` no lo repita.
+ */
+async function processUpdate(
+  rawUpdate: unknown,
+  deps: UpdateDeps,
+  ackedEarly = false,
+): Promise<void> {
+  // Contamos las respuestas emitidas envolviendo el transporte. Todos los caminos de
+  // `dispatch` (y sus sub-handlers) envian por esta instancia, asi que el contador es fiable.
+  let sentCount = 0;
+  const countingTransport: TelegramTransport = {
+    sendMessage: async (
+      chatId: number,
+      text: string,
+      buttons?: readonly (readonly string[])[],
+    ): Promise<void> => {
+      sentCount += 1;
+      await deps.transport.sendMessage(chatId, text, buttons);
+    },
+    // El menu inline TAMBIEN es una respuesta visible: cuenta para la red de seguridad.
+    sendInlineKeyboard: async (chatId, text, rows): Promise<void> => {
+      sentCount += 1;
+      await deps.transport.sendInlineKeyboard(chatId, text, rows);
+    },
+    // El ACK del callback (apagar el spinner) NO es un mensaje al usuario: NO cuenta.
+    answerCallbackQuery: async (callbackQueryId, text): Promise<void> => {
+      await deps.transport.answerCallbackQuery(callbackQueryId, text);
+    },
+  };
+
+  try {
+    await dispatch(rawUpdate, { ...deps, transport: countingTransport }, ackedEarly);
+  } catch (error) {
+    // RED DE SEGURIDAD FINAL: si `dispatch` (o cualquier `sendMessage` que dispare
+    // dentro, p. ej. por un timeout de `fetchWithTimeout` o un `!res.ok` de la API de
+    // Telegram) lanza sin haber sido atrapado en un nivel mas interno, NO dejamos a
+    // la persona en silencio absoluto. Solo registramos (sin PII) e intentamos, best
+    // effort, enviar RESCUE.
+    //
+    // TRADE-OFF DELIBERADO (invariante innegociable): NO reejecutamos el efecto que
+    // pudo haber quedado a mitad de camino, ni desmarcamos el `update_id` del dedup
+    // ni liberamos el lock del chat antes de tiempo: reintentar automaticamente aqui
+    // arriesgaria una escritura DOBLE (doble registro), que en una plataforma de
+    // busqueda de personas es peor que pedirle a la persona que reintente. Si el
+    // fallo ocurrio ANTES de cualquier escritura, la persona recibe RESCUE en vez de
+    // un reintento automatico: es aceptable, y nunca peor que el silencio total que
+    // habia antes de este fix.
+    console.error(
+      "[bot-telegram] Fallo no atrapado procesando un update; se intenta enviar RESCUE.",
+      String(error),
+    );
+    const chatId = rescueChatId(rawUpdate);
+    if (chatId !== null) {
+      try {
+        await deps.transport.sendMessage(chatId, RESCUE);
+      } catch {
+        // Best-effort: si tambien falla el envio de rescate, no hay mas margen aqui;
+        // el error original ya quedo registrado arriba.
+      }
+    }
+    return;
+  }
+
+  if (sentCount > 0) return;
+  const chatId = rescueChatId(rawUpdate);
+  if (chatId !== null) {
+    // FIX 3 (judgment-day): tambien best-effort, en simetria con el RESCUE del catch de
+    // arriba. Con la Fase B, mas caminos de callback llegan a esta rama (p. ej. un
+    // callback_query desconocido que no dispara ninguna respuesta); si este envio
+    // tambien fallara, no queremos que la excepcion escape de `processUpdate` sin atrapar.
+    try {
+      await deps.transport.sendMessage(chatId, RESCUE);
+    } catch {
+      // Best-effort: si tambien falla el envio de rescate, no hay mas margen aqui.
+    }
+  }
+}
+
+/**
+ * Devuelve el chatId cuando el update trae contenido real de un chat de usuario que
+ * merece una respuesta de rescate: un `message` O un `callback_query` (toque de un
+ * boton inline del menu M-1). Para un callback usamos `message.chat.id` y, si no
+ * viene (mensaje viejo o inaccesible), caemos a `from.id`. Asi un callback que falle
+ * NUNCA deja al usuario en silencio ni con el spinner girando para siempre.
+ *
+ * Devuelve `null` para updates legitimamente ignorables sin `message` ni
+ * `callback_query` (edited_message, my_chat_member, channel_post...). Reusa el schema
+ * de saneo (guardrail #6).
+ */
+function rescueChatId(rawUpdate: unknown): number | null {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  if (!parsed.success) return null;
+  const { message, callback_query } = parsed.data;
+  if (message !== undefined) return message.chat.id;
+  if (callback_query !== undefined) {
+    return callback_query.message?.chat.id ?? callback_query.from?.id ?? null;
+  }
+  return null;
+}
+
+/**
+ * Procesa un update crudo de Telegram de principio a fin. No lanza ante updates
+ * raros (los ignora) ni ante fallos del backend (responde un mensaje amable).
+ *
+ * `ackedEarly` (FIX 1): true si `handleUpdate` ya mando el ACK del callback_query antes
+ * del ChatLock; se pasa como `skipAck` a `handleMenuCallbackQuery` para no repetirlo.
+ */
+async function dispatch(
+  rawUpdate: unknown,
+  deps: UpdateDeps,
+  ackedEarly = false,
+): Promise<void> {
   // 0) Menu inline (callback_query): intercept ANTES de parsear mensaje.
   //    handleMenuCallbackQuery retorna true si lo manejo; false si no aplica.
   //
@@ -135,7 +363,10 @@ export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promis
   // UnifiedEntryState in addition to ConversationState. We bridge via an adapter
   // that satisfies the wider type. The cast in get() is safe: ConversationState
   // is always a valid PersistableState. The set() cast is also safe because the
-  // menu handler only ever writes back a state that originated from the machine.
+  // menu handler only ever writes back a state that originated from the machine
+  // OR from `SEARCH_REGISTER_PERSON`/`SEARCH_REGISTER_PET`, que escriben un
+  // `UnifiedEntryState` fresco (`initialUnifiedEntryState`), tambien valido en
+  // `PersistableState`.
   if (
     await handleMenuCallbackQuery(rawUpdate, {
       transport: deps.transport,
@@ -149,6 +380,14 @@ export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promis
           deps.sessions.set(chatId, state as Parameters<typeof deps.sessions.set>[1]);
         },
       },
+      // Los botones del menu que arrancan un flujo de la maquina se ejecutan por el
+      // MISMO pipeline que el texto (step -> replies -> efecto -> re-inyeccion). Asi
+      // dispatchMenuEntry deja de ser codigo muerto: los efectos SI corren y persisten.
+      runMachineCommand: (chatId: number, command: string) =>
+        runConversation(chatId, { kind: "command", command }, deps),
+      // FIX 1: si `handleUpdate` ya ACKeo este callback_query ANTES del ChatLock, no lo
+      // repetimos aqui (evita un doble answerCallbackQuery sin motivo).
+      skipAck: ackedEarly,
     })
   )
     return;
@@ -175,42 +414,24 @@ export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promis
   // (comandos globales, sin estado de sesion). Si lo manejamos aqui, terminamos.
   if (await handleReunionConsent(chatId, content, deps)) return;
 
-  // RESCATADO (Slice D): /reportar_rescatado <personId> — el BUSCADOR reporta encontrar alguien.
-  // Manejado FUERA de la maquina (como reunionConsent): comando global sin estado de sesion.
-  if (await handleReportarRescatado(chatId, content, deps)) return;
-
   // REVEAL BILATERAL (PR7): /compartir_contacto — solicitar reveal de contacto en relay activo.
   // Comando global fuera de la maquina: requiere relay activo. El intercambio solo ocurre
   // cuando AMBAS partes lo pidieron (guardrail #1: el telefono nunca viaja hasta entonces).
   if (await handleCompartirContacto(chatId, content, deps)) return;
 
-  // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja.
-  if (
-    await handleUnifiedEntryUpdate(rawUpdate, {
-      transport: deps.transport,
-      sessions: deps.sessions as {
-        get(chatId: number): unknown;
-        set(chatId: number, state: unknown): void;
-      },
-      backend: {
-        searchPersonsUnified: async (query: string) => {
-          try {
-            return await deps.backend.searchPersons(query);
-          } catch {
-            return [];
-          }
-        },
-        searchPetsUnified: async (query: string) => {
-          try {
-            return await deps.backend.searchPets(query);
-          } catch {
-            return [];
-          }
-        },
-        subscribeToCase: async (_caseId: string, _domain: string) => ({ ok: true }),
-      },
-    })
-  )
+  // FIX 2 (judgment-day): TODO comando global reconocido por la maquina de `core`
+  // (/start, /ayuda, /cancelar y tambien /borrar, /rescatado, /puntos, /necesidades...
+  // via `isGlobalCommand`, que espeja `CMD_TO_FLOW`) debe llegar SIEMPRE a la maquina
+  // para SALIR de cualquier flujo, aunque la sesion este en unified_entry. Antes de este
+  // fix, la lista local (`GLOBAL_RESET_COMMANDS`) solo tenia /ayuda y /cancelar: cualquier
+  // OTRO comando global se tragaba como texto de busqueda dentro de unified_entry en vez
+  // de sacar a la persona del flujo. `/start` sale por aqui igual que el resto: la maquina
+  // responde `toMenu(WELCOME)`, que el adaptador emite como el menu inline unificado.
+  const isGlobalReset = isGlobalCommand(globalCommand(content));
+
+  // Flujo unificado U-1: si la sesion esta en ese flujo, el handler lo maneja (salvo que
+  // sea un comando global de salida, que debe ir a la maquina).
+  if (!isGlobalReset && (await handleUnifiedEntryUpdate(rawUpdate, unifiedEntryDeps(deps))))
     return;
 
   const input = toInput(content);
@@ -225,6 +446,34 @@ export async function handleUpdate(rawUpdate: unknown, deps: UpdateDeps): Promis
     if (verb === "/cancelar") {
       if (await handleCancelarRelay(chatId, channel, deps)) return;
     }
+  }
+
+  // ── COLD-START IA (Fase C, decision del owner) ────────────────────────────
+  // Si la sesion esta en idle y llega TEXTO libre (no comando) y HAY cliente IA,
+  // arrancamos el flujo unificado (que ira a `extracting`) para entender el mensaje.
+  // SIN cliente IA (o sin clave), NO se toca nada: idle + texto sigue mostrando el
+  // menu por la maquina (comportamiento EXACTO de hoy). Va tras el relay-intercept
+  // (un relay activo gana) y solo para texto libre.
+  //
+  // FIX 3 (judgment-day, ALTO): si el texto es TRIVIAL (saludo, "1", "gracias"...),
+  // NO arrancamos el flujo unificado — mostramos el menu clasico, sin gastar una
+  // llamada a la IA en algo que evidentemente no describe a nadie (stack gratuito).
+  //
+  // FIX 4 (judgment-day, MEDIO): el dominio inicial ya NO se fija a ciegas en
+  // "person" — `detectDomainFromText` mira palabras clave de mascota en el
+  // mensaje, asi que si la IA degrada mas adelante la busqueda clasica cae en el
+  // dominio correcto (antes: "se perdio mi perro" buscaba en la tabla de personas).
+  if (
+    input.kind === "text" &&
+    deps.ai?.client != null &&
+    isIdleSession(deps.sessions.get(chatId)) &&
+    !isTrivialInput(input.text)
+  ) {
+    deps.sessions.set(
+      chatId,
+      initialUnifiedEntryState(detectDomainFromText(input.text)) as unknown as ConversationState,
+    );
+    if (await handleUnifiedEntryUpdate(rawUpdate, unifiedEntryDeps(deps))) return;
   }
 
   await runConversation(chatId, input, deps);
@@ -350,6 +599,17 @@ function parseCommandVerb(text: string): string {
   return trimmed.split(/\s+/)[0]?.split("@")[0]?.toLowerCase() ?? "";
 }
 
+/**
+ * Devuelve el comando GLOBAL normalizado del texto (aplicando alias como /help->/ayuda,
+ * /cancel->/cancelar), o "" si el texto no es un comando. Usa el mismo mapa `COMMANDS`
+ * que `toInput`, para que la deteccion de comandos globales coincida con la maquina.
+ */
+function globalCommand(content: string): string {
+  const verb = parseCommandVerb(content);
+  if (verb === "") return "";
+  return COMMANDS[verb] ?? verb;
+}
+
 // ── Reunion consent (commands /conectar | /rechazar) ─────────────────────────
 
 /**
@@ -380,54 +640,6 @@ async function handleReunionConsent(
     await deps.transport.sendMessage(chatId, REUNION_CONSENT_FAILED);
   }
   return true;
-}
-
-/**
- * Atiende el comando /reportar_rescatado <personId> del BUSCADOR.
- * Devuelve `true` si el contenido era ese comando (ya se respondio), o `false`.
- *
- * El personId llega como segundo token del comando; si falta, pedimos que lo indique.
- * No usa sesion: es un comando global, similar a /conectar.
- */
-async function handleReportarRescatado(
-  chatId: number,
-  content: string,
-  deps: UpdateDeps,
-): Promise<boolean> {
-  const tokens = content.trim().split(/\s+/);
-  const verb = (tokens[0] ?? "").split("@")[0]?.toLowerCase() ?? "";
-  if (verb !== "/reportar_rescatado") return false;
-
-  const personId = tokens[1];
-  if (personId === undefined || personId.trim().length === 0) {
-    await deps.transport.sendMessage(chatId, RESCATADO_NO_PERSON_ID);
-    return true;
-  }
-
-  const channel: ChannelIdentity = { plataforma: PLATAFORMA, chatId: String(chatId) };
-  try {
-    const status = await deps.backend.reportRescatado(personId.trim(), channel);
-    await deps.transport.sendMessage(chatId, rescatadoMessage(status));
-  } catch {
-    await deps.transport.sendMessage(chatId, RESCATADO_FAILED);
-  }
-  return true;
-}
-
-/** Traduce el outcome del rescatado a un mensaje calido y claro. Sin datos de contacto. */
-function rescatadoMessage(status: RescatadoStatus): string {
-  switch (status) {
-    case "queued":
-      return RESCATADO_QUEUED;
-    case "human_review":
-      return RESCATADO_HUMAN_REVIEW;
-    case "consent_pending":
-      return RESCATADO_CONSENT_PENDING;
-    case "operator_queue":
-      return RESCATADO_OPERATOR_QUEUE;
-    case "failed":
-      return RESCATADO_FAILED;
-  }
 }
 
 /** Traduce el estado del consentimiento del registrante a un mensaje calido. */
@@ -648,17 +860,20 @@ async function executeEffect(
         return { type: "request_reunion", status: "failed" };
       }
     }
-  }
-}
-
-/** Envia en orden todas las respuestas de un paso por el transporte. */
-async function sendReplies(
-  chatId: number,
-  replies: readonly Reply[],
-  transport: TelegramTransport,
-): Promise<void> {
-  for (const r of replies) {
-    await transport.sendMessage(chatId, r.text, r.buttons);
+    case "report_rescatado": {
+      try {
+        // El BUSCADOR reporta haber encontrado a una persona YA REGISTRADA (Fase D,
+        // rama "lo encontré"). Reusa el mismo POST /rescatado del comando retirado
+        // /reportar_rescatado. Sin searchId: el backend enruta a revision humana
+        // (operator_queue) por diseno. Sin dato de contacto (guardrail #1).
+        const status = await backend.reportRescatado(effect.personId, channel);
+        return { type: "report_rescatado", status };
+      } catch {
+        // Cualquier fallo se modela como 'failed': mensaje generico, sin revelar si el
+        // registro existe ni de quien es (guardrail #1).
+        return { type: "report_rescatado", status: "failed" };
+      }
+    }
   }
 }
 

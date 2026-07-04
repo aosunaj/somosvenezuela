@@ -576,11 +576,14 @@ describe("borrado seguro por canal (elige de TUS registros, sin pegar codigos)",
 describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)", () => {
   const SYNTH_ID = "11111111-1111-4111-8111-111111111111";
 
-  it("lista mis registros, elijo el 1 y confirmo: llama a markFoundByChannel con id y canal", async () => {
+  // Fase D "pregunta primero": /rescatado ahora pregunta el ROL antes de listar.
+  // "Yo lo registré" (dueno) rejoin-ea el flujo EXISTENTE sin cambios de comportamiento.
+
+  it("pregunta el rol; elijo dueno, listo mis registros, elijo el 1 y confirmo: llama a markFoundByChannel con id y canal", async () => {
     const backend = new FakeBackend({ myPersonsResults: [ownedPersonFixture()] });
     const { deps, transport, sessions } = makeDeps(backend);
 
-    await send(deps, CHAT, BUTTON.rescatado, "1", BUTTON.confirmar);
+    await send(deps, CHAT, BUTTON.rescatado, BUTTON.roleOwner, "1", BUTTON.confirmar);
 
     expect(backend.listMyPersonsCalls).toHaveLength(1);
     expect(backend.markFoundCalls).toHaveLength(1);
@@ -599,7 +602,7 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
     const backend = new FakeBackend({ myPersonsResults: [] });
     const { deps, transport } = makeDeps(backend);
 
-    await send(deps, CHAT, BUTTON.rescatado);
+    await send(deps, CHAT, BUTTON.rescatado, BUTTON.roleOwner);
 
     expect(backend.listMyPersonsCalls).toHaveLength(1);
     expect(backend.markFoundCalls).toHaveLength(0);
@@ -610,7 +613,7 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
     const backend = new FakeBackend({ myPersonsResults: [ownedPersonFixture()], markFoundNotOwner: true });
     const { deps, transport } = makeDeps(backend);
 
-    await send(deps, CHAT, BUTTON.rescatado, "1", BUTTON.confirmar);
+    await send(deps, CHAT, BUTTON.rescatado, BUTTON.roleOwner, "1", BUTTON.confirmar);
 
     expect(backend.markFoundCalls).toHaveLength(1);
     // Mensaje generico de la maquina (no confirma existencia ni pertenencia a un tercero).
@@ -625,7 +628,7 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
     const { deps, transport } = makeDeps(backend);
 
     await expect(
-      send(deps, CHAT, BUTTON.rescatado, "1", BUTTON.confirmar),
+      send(deps, CHAT, BUTTON.rescatado, BUTTON.roleOwner, "1", BUTTON.confirmar),
     ).resolves.toBeUndefined();
 
     expect(backend.markFoundCalls).toHaveLength(1);
@@ -824,5 +827,22 @@ describe("fotos y contenido sin texto", () => {
     // No se descarta en silencio: respondemos una guia para que no quede colgada.
     expect(transport.sent).toHaveLength(1);
     expect(transport.allText()).toContain("solo puedo leer mensajes de texto");
+  });
+});
+
+// Fase D (unit 8): el comando /reportar_rescatado <personId> pegado a mano queda
+// SUPERADO por el flujo guiado "pregunta primero" (rescatado -> "Yo lo encontré" ->
+// busqueda -> elegir -> confirmar). Ya no hay un manejador dedicado: la maquina lo
+// trata como cualquier comando desconocido (un solo camino de reporte, sin divergencia).
+describe("comando retirado /reportar_rescatado (superado por el flujo guiado, Fase D)", () => {
+  it("ya NO llama a reportRescatado directamente con un id pegado a mano", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/reportar_rescatado cccccccc-0000-4000-8000-000000000003");
+
+    expect(backend.reportRescatadoCalls).toHaveLength(0);
+    // Se trata como un comando desconocido (mismo camino que cualquier /comando invalido).
+    expect(transport.allText().toLowerCase()).toContain("no reconozco esa opcion");
   });
 });

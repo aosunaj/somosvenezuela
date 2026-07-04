@@ -1,4 +1,5 @@
 import type { EstadoPersona } from "../enums.js";
+import type { ReportRescatadoResult, Reply } from "./state.js";
 import type {
   OwnedPerson,
   PublicNeed,
@@ -39,6 +40,9 @@ export const BUTTON = {
   cancelar: "Cancelar",
   omitir: "Omitir",
   noConectar: "No, volver al inicio",
+  // Fase D ("pregunta primero"): quien soy respecto a la persona.
+  roleOwner: "Yo lo registré",
+  roleFinder: "Yo lo encontré",
 } as const;
 
 /** Teclado del menu principal. */
@@ -51,6 +55,17 @@ export function menuButtons(): string[][] {
     [BUTTON.borrar],
     [BUTTON.ayuda],
   ];
+}
+
+/**
+ * SINGLE source of truth for "this reply IS the main menu". Carries the text reply
+ * keyboard (`menuButtons()`) for adapters that render it as-is (WhatsApp), plus the
+ * additive `mainMenu` marker so Telegram can swap it for the inline keyboard M-1.
+ * Every point that returns to the main menu MUST use this helper so all adapters see
+ * one consistent signal.
+ */
+export function mainMenuReply(text: string): Reply {
+  return { text, buttons: menuButtons(), mainMenu: true };
 }
 
 /** Teclado de confirmacion (confirmar / cancelar). */
@@ -78,6 +93,8 @@ export const HELP =
   "- Ver los puntos de encuentro y las zonas.\n" +
   "- Ver las necesidades de cada zona.\n" +
   "- Marcar como encontrada con vida a una persona que registraste.\n" +
+  "- Avisar que encontraste a alguien que registro otra persona: entra a " +
+  "\"Marcar como encontrada\" y elige \"Yo lo encontré\".\n" +
   "- Borrar un registro que hayas creado.\n\n" +
   "En cualquier momento puedes escribir /cancelar para volver al inicio.";
 
@@ -85,6 +102,14 @@ export const CANCELLED = "Listo, volvimos al inicio. ¿En que te ayudamos?";
 
 export const UNKNOWN_COMMAND =
   "No reconozco esa opcion. Elige una del menu o escribe /ayuda.";
+
+/**
+ * Mensaje de ULTIMO RECURSO del adaptador. Se envia solo cuando un update trae
+ * contenido real de un chat de usuario pero, tras procesarlo, no se emitio NINGUNA
+ * respuesta. Evita dejar a la persona colgada sin reaccion (nadie se queda atras).
+ */
+export const RESCUE =
+  "Perdon, no te entendimos. Escribe /start para empezar de nuevo.";
 
 // ── Registro de persona ──────────────────────────────────────────────────────
 
@@ -130,8 +155,12 @@ export function registerDone(id?: string): string {
   );
 }
 
+// FIX 3 (judgment-day): el cold start real del backend (plan gratuito) puede tardar
+// cerca de un minuto. La copy avisa, sin tecnicismos, que puede ser cuestion de
+// esperar un momento y reintentar, para no sonar a un fallo definitivo.
 export const REGISTER_FAILED =
-  "No pudimos guardar el registro ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos guardar el registro ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /** Muestra "(sin dato)" cuando un campo opcional quedo vacio. */
 function orDash(value: string | null | undefined): string {
@@ -183,7 +212,8 @@ export const REGISTER_PET_EMPTY =
   "Cuentanos su nombre, tipo, raza o zona.";
 
 export const REGISTER_PET_FAILED =
-  "No pudimos guardar la mascota ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos guardar la mascota ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /**
  * Mensaje final del registro de mascota. Como en personas, si el backend devolvio
@@ -258,7 +288,8 @@ export const SEARCH_NO_RESULTS =
   "No encontramos coincidencias por ahora. El registro sigue creciendo: vuelve a intentarlo mas tarde.";
 
 export const SEARCH_FAILED =
-  "No pudimos completar la busqueda ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos completar la busqueda ahora mismo. Es posible que el sistema recien " +
+  "este arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /**
  * Formatea los resultados de busqueda para mostrarlos al usuario.
@@ -350,7 +381,8 @@ export const REUNION_MINOR_BLOCKED =
  * quien es (guardrail #1): un mensaje neutro y amable.
  */
 export const REUNION_REQUEST_FAILED =
-  "No pudimos iniciar la conexion ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos iniciar la conexion ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Busqueda de mascotas ─────────────────────────────────────────────────────
 
@@ -364,7 +396,8 @@ export const SEARCH_PET_NO_RESULTS =
   "No encontramos mascotas que coincidan por ahora. El registro sigue creciendo: vuelve a intentarlo mas tarde.";
 
 export const SEARCH_PET_FAILED =
-  "No pudimos completar la busqueda ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos completar la busqueda ahora mismo. Es posible que el sistema recien " +
+  "este arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 /**
  * Formatea los resultados de busqueda de mascotas para mostrarlos al usuario.
@@ -508,7 +541,8 @@ export const DELETE_DONE =
   "Registro borrado. Si necesitas algo mas, aqui estamos.";
 
 export const DELETE_FAILED =
-  "No pudimos borrar el registro ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos borrar el registro ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Rescatado (el dueno marca su registro como encontrado con vida) ──────────
 
@@ -541,7 +575,8 @@ export const MARK_FOUND_DONE =
   "Marcado como encontrado con vida. Gracias por avisar: nadie se queda atras.";
 
 export const MARK_FOUND_FAILED =
-  "No pudimos marcar el registro ahora mismo. Por favor, intentalo de nuevo en un momento.";
+  "No pudimos marcar el registro ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Búsqueda — pregunta de menor (R2-4a) ────────────────────────────────────
 //
@@ -559,4 +594,93 @@ export const SEARCH_MENOR_INVALID =
 /** Teclado para la pregunta de menor: Sí / No. */
 export function menorButtons(): string[][] {
   return [["Sí", "No"]];
+}
+
+// ── Rescatado — pregunta de rol (Fase D: "pregunta primero") ───────────────
+//
+// Antes de listar tus registros, "Marcar como encontrada" pregunta si quien
+// escribe es quien REGISTRO a la persona (dueño) o quien la ENCONTRO (buscador).
+// Espeja el paso 'menor' (R2-4a): nunca tiene default silencioso; una respuesta
+// no reconocida re-pide sin avanzar.
+
+export const ASK_ROLE_PERSON =
+  "¿Quién eres respecto a esta persona? ¿Tú la registraste, o tú la encontraste?";
+
+export const ASK_ROLE_INVALID =
+  "Por favor, elige una opción: ¿tú la registraste, o tú la encontraste?";
+
+/** Teclado de la pregunta de rol: quien registró / quien encontró, con salida. */
+export function roleButtons(): string[][] {
+  return [[BUTTON.roleOwner], [BUTTON.roleFinder], [BUTTON.cancelar]];
+}
+
+// ── Rescatado — rama ENCONTRADOR ("lo encontré", Fase D) ────────────────────
+//
+// Reusa la MISMA busqueda guiada del reencuentro (SEARCH_ASK_*); solo cambian el
+// prompt de 'choosing' (aqui, no habla de "conectar") y el paso extra 'confirm_found'
+// (eco del nombre) antes de reportar. La copy de resultado reusa el TONO de las
+// RESCATADO_* que tenia el comando retirado /reportar_rescatado (sin drift).
+
+/** Invitacion a elegir a quien encontraste, TOCANDO su numero de la lista. */
+export function foundPickPrompt(count: number): string {
+  const elige =
+    count === 1
+      ? "Si es la persona que encontraste, toca el boton 1."
+      : `Toca el numero de la persona que encontraste (del 1 al ${count}).`;
+  return `${elige} Si no es ninguna de la lista, pulsa Cancelar.`;
+}
+
+export const FOUND_PICK_INVALID =
+  "No entendi cual elegiste. Toca el numero de la lista, o pulsa Cancelar.";
+
+/** Pide confirmar el nombre antes de avisar a quien registro a la persona. */
+export function foundConfirm(nombre: string): string {
+  return (
+    `Vas a avisar que encontraste a ${nombre}.\n` +
+    "Notificaremos a quien la registro para que lo confirme. ¿Confirmas?"
+  );
+}
+
+export const FOUND_QUEUED =
+  "Gracias. Notificamos a quien registro a esa persona para que confirme el reencuentro. " +
+  "Si aceptan, les pondremos en contacto.";
+
+export const FOUND_HUMAN_REVIEW =
+  "El caso requiere revision de nuestro equipo. Nos pondremos en contacto pronto. Gracias.";
+
+export const FOUND_CONSENT_PENDING =
+  "Ya hay una solicitud de reencuentro en curso para esa persona. Espera la respuesta.";
+
+export const FOUND_OPERATOR_QUEUE =
+  "El caso fue derivado a nuestro equipo. Nos pondremos en contacto pronto.";
+
+export const FOUND_FAILED =
+  "No pudimos procesar el reporte ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
+
+// FIX C (judgment-day): copy honesta para canales sin paridad HTTP para este
+// reporte (hoy, WhatsApp). A diferencia de FOUND_FAILED (fallo transitorio real,
+// donde reintentar SI puede funcionar), aqui reintentar nunca va a funcionar
+// desde este canal: no insinuamos un reintento enganoso para un reporte de
+// vida-o-muerte.
+export const FOUND_UNAVAILABLE =
+  "Por ahora esta opcion no esta disponible por este canal. Estamos trabajando para " +
+  "habilitarla pronto. Gracias por avisar.";
+
+/** Traduce el `status` de `report_rescatado` a un mensaje calido y claro. */
+export function reportRescatadoMessage(status: ReportRescatadoResult["status"]): string {
+  switch (status) {
+    case "queued":
+      return FOUND_QUEUED;
+    case "human_review":
+      return FOUND_HUMAN_REVIEW;
+    case "consent_pending":
+      return FOUND_CONSENT_PENDING;
+    case "operator_queue":
+      return FOUND_OPERATOR_QUEUE;
+    case "failed":
+      return FOUND_FAILED;
+    case "unavailable":
+      return FOUND_UNAVAILABLE;
+  }
 }

@@ -22,7 +22,9 @@
     "eval": "tsx eval/run-eval.ts"
   },
   "dependencies": {
-    "core": "workspace:*"
+    "@anthropic-ai/sdk": "^0.110.0",
+    "core": "workspace:*",
+    "zod": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

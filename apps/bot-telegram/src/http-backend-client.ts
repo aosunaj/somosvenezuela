@@ -7,6 +7,7 @@ import {
 } from "core";
 import { z } from "zod";
 import type { OwnedPerson, PublicNeed, PublicZone } from "core";
+import { fetchWithTimeout, resolveTimeoutMs } from "./fetch-with-timeout.js";
 import {
   NotOwnerError,
   type ActiveRelayInfo,
@@ -96,8 +97,9 @@ const reunionConsentResponseSchema = z.object({
 export class HttpBackendClient implements BackendClient {
   readonly #baseUrl: string;
   readonly #botSecret: string | undefined;
+  readonly #timeoutMs: number;
 
-  constructor(baseUrl: string, botSecret?: string) {
+  constructor(baseUrl: string, botSecret?: string, timeoutMs?: number) {
     // Normalizamos la base para evitar dobles barras al concatenar rutas.
     this.#baseUrl = baseUrl.replace(/\/+$/, "");
     // Secreto compartido bot<->backend para las rutas by-channel del Modelo B
@@ -105,6 +107,18 @@ export class HttpBackendClient implements BackendClient {
     // arranque del bot y viaja en el header x-bot-secret de esas llamadas. NUNCA se
     // imprime ni se expone.
     this.#botSecret = botSecret;
+    // Timeout de red aplicado a TODAS las llamadas al backend. Por defecto se resuelve
+    // del entorno (BACKEND_TIMEOUT_MS); inyectable para tests.
+    this.#timeoutMs = timeoutMs ?? resolveTimeoutMs();
+  }
+
+  /**
+   * Envoltura de `fetch` con el timeout del cliente. Un timeout (backend dormido) se
+   * rechaza como cualquier error de red y el llamador lo traduce a ok:false / null,
+   * de modo que el usuario nunca queda colgado.
+   */
+  #fetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+    return fetchWithTimeout(input, init ?? {}, this.#timeoutMs);
   }
 
   /**
@@ -120,7 +134,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async createPerson(data: unknown): Promise<{ readonly id: string }> {
-    const res = await fetch(`${this.#baseUrl}/persons`, {
+    const res = await this.#fetch(`${this.#baseUrl}/persons`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(data),
@@ -141,7 +155,7 @@ export class HttpBackendClient implements BackendClient {
     person: unknown,
     channel: ChannelIdentity,
   ): Promise<{ readonly id: string }> {
-    const res = await fetch(`${this.#baseUrl}/register-person`, {
+    const res = await this.#fetch(`${this.#baseUrl}/register-person`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       // El backend persiste el vinculo usuario<->canal a partir de `channel`.
@@ -161,7 +175,7 @@ export class HttpBackendClient implements BackendClient {
     pet: unknown,
     channel: ChannelIdentity,
   ): Promise<{ readonly id: string }> {
-    const res = await fetch(`${this.#baseUrl}/pets`, {
+    const res = await this.#fetch(`${this.#baseUrl}/pets`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       // El backend resuelve el vinculo usuario<->canal a partir de `channel` y crea
@@ -182,7 +196,7 @@ export class HttpBackendClient implements BackendClient {
     personId: string,
     channel: ChannelIdentity,
   ): Promise<void> {
-    const res = await fetch(
+    const res = await this.#fetch(
       `${this.#baseUrl}/persons/${encodeURIComponent(personId)}/by-channel`,
       {
         method: "DELETE",
@@ -210,7 +224,7 @@ export class HttpBackendClient implements BackendClient {
     personId: string,
     channel: ChannelIdentity,
   ): Promise<void> {
-    const res = await fetch(
+    const res = await this.#fetch(
       `${this.#baseUrl}/persons/${encodeURIComponent(personId)}/found-by-channel`,
       {
         method: "POST",
@@ -235,7 +249,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async listMyPersons(channel: ChannelIdentity): Promise<readonly OwnedPerson[]> {
-    const res = await fetch(`${this.#baseUrl}/persons/mine-by-channel`, {
+    const res = await this.#fetch(`${this.#baseUrl}/persons/mine-by-channel`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       // El backend autoriza por la propiedad del canal; no enviamos contact_id.
@@ -256,7 +270,7 @@ export class HttpBackendClient implements BackendClient {
     personId: string,
     channel: ChannelIdentity,
   ): Promise<ReunionRequestStatus> {
-    const res = await fetch(`${this.#baseUrl}/reunion/request`, {
+    const res = await this.#fetch(`${this.#baseUrl}/reunion/request`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       // El backend correlaciona al buscador por la propiedad del canal; no enviamos
@@ -277,7 +291,7 @@ export class HttpBackendClient implements BackendClient {
     decision: ReunionDecision,
     channel: ChannelIdentity,
   ): Promise<ReunionConsentStatus> {
-    const res = await fetch(`${this.#baseUrl}/reunion/consent`, {
+    const res = await this.#fetch(`${this.#baseUrl}/reunion/consent`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       // El backend correlaciona la solicitud pendiente por la propiedad del canal del
@@ -331,7 +345,7 @@ export class HttpBackendClient implements BackendClient {
       body["es_menor"] = es_menor;
     }
 
-    const res = await fetch(`${this.#baseUrl}/searches`, {
+    const res = await this.#fetch(`${this.#baseUrl}/searches`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -360,7 +374,7 @@ export class HttpBackendClient implements BackendClient {
       url.searchParams.set("zona", zona);
     }
 
-    const res = await fetch(url, { method: "GET" });
+    const res = await this.#fetch(url, { method: "GET" });
     if (!res.ok) {
       throw new Error(`GET /search/pets fallo con estado ${res.status}`);
     }
@@ -374,7 +388,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async listZones(): Promise<readonly PublicZone[]> {
-    const res = await fetch(`${this.#baseUrl}/zones`, { method: "GET" });
+    const res = await this.#fetch(`${this.#baseUrl}/zones`, { method: "GET" });
     if (!res.ok) {
       throw new Error(`GET /zones fallo con estado ${res.status}`);
     }
@@ -386,7 +400,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async listNeeds(): Promise<readonly PublicNeed[]> {
-    const res = await fetch(`${this.#baseUrl}/needs`, { method: "GET" });
+    const res = await this.#fetch(`${this.#baseUrl}/needs`, { method: "GET" });
     if (!res.ok) {
       throw new Error(`GET /needs fallo con estado ${res.status}`);
     }
@@ -408,7 +422,7 @@ export class HttpBackendClient implements BackendClient {
 
   async getActiveRelay(channel: ChannelIdentity): Promise<ActiveRelayInfo | null> {
     try {
-      const res = await fetch(`${this.#baseUrl}/relay/active`, {
+      const res = await this.#fetch(`${this.#baseUrl}/relay/active`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -430,7 +444,7 @@ export class HttpBackendClient implements BackendClient {
     text: string,
     channel: ChannelIdentity,
   ): Promise<void> {
-    const res = await fetch(
+    const res = await this.#fetch(
       `${this.#baseUrl}/relay/${encodeURIComponent(relayId)}/forward`,
       {
         method: "POST",
@@ -447,7 +461,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async closeRelay(relayId: string, channel: ChannelIdentity): Promise<void> {
-    const res = await fetch(
+    const res = await this.#fetch(
       `${this.#baseUrl}/relay/${encodeURIComponent(relayId)}/close`,
       {
         method: "POST",
@@ -468,7 +482,7 @@ export class HttpBackendClient implements BackendClient {
     decision: "aceptado" | "rechazado",
     channel: ChannelIdentity,
   ): Promise<void> {
-    const res = await fetch(
+    const res = await this.#fetch(
       `${this.#baseUrl}/consent/${encodeURIComponent(consentId)}/respond`,
       {
         method: "POST",
@@ -486,7 +500,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async requestRelayReveal(relayId: string, channel: ChannelIdentity): Promise<void> {
-    const res = await fetch(
+    const res = await this.#fetch(
       `${this.#baseUrl}/relay/${encodeURIComponent(relayId)}/reveal`,
       {
         method: "POST",
@@ -503,7 +517,7 @@ export class HttpBackendClient implements BackendClient {
   }
 
   async sweepConsent(): Promise<void> {
-    const res = await fetch(`${this.#baseUrl}/consent/sweep`, {
+    const res = await this.#fetch(`${this.#baseUrl}/consent/sweep`, {
       method: "POST",
       headers: { "content-type": "application/json" },
     });
@@ -522,7 +536,7 @@ export class HttpBackendClient implements BackendClient {
     channel: ChannelIdentity,
   ): Promise<RescatadoStatus> {
     try {
-      const res = await fetch(`${this.#baseUrl}/rescatado`, {
+      const res = await this.#fetch(`${this.#baseUrl}/rescatado`, {
         method: "POST",
         // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
         headers: this.#modelBHeaders(),
