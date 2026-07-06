@@ -643,19 +643,19 @@ describe("rescatado de mascota por canal (rama DUENO, elige de TUS mascotas)", (
   });
 });
 
-describe("rescatado de mascota por canal (rama ENCONTRADOR, Slice 1): stub honesto sin busqueda de persona", () => {
-  it("'Yo la encontré' muestra el stub honesto y NUNCA busca ni reporta a una persona", async () => {
-    const backend = new FakeBackend();
-    const { deps, transport, sessions } = makeDeps(backend);
+describe("rescatado de mascota por canal (rama ENCONTRADOR, Slice 2): entra a la busqueda de mascotas", () => {
+  it("'Yo la encontré' pide que mascota encontraste y NUNCA busca ni reporta a una persona", async () => {
+    const backend = new FakeBackend({ petResults: [] });
+    const { deps, transport } = makeDeps(backend);
 
-    await send(deps, WA, BUTTON.rescatadoMascota, BUTTON.roleFinderPet);
+    await send(deps, WA, BUTTON.rescatadoMascota, BUTTON.roleFinderPet, "Firulais");
 
-    expect(transport.allText().toLowerCase()).toMatch(/no esta disponible|terminando/);
-    // Trap latente: NUNCA arranca la busqueda de personas ni reporta a una persona.
+    // Busca MASCOTAS, jamas personas (trap latente).
+    expect(backend.petSearchCalls).toHaveLength(1);
     expect(backend.searchCalls).toHaveLength(0);
     expect(backend.markFoundCalls).toHaveLength(0);
-    expect(backend.markPetFoundCalls).toHaveLength(0);
-    expect(sessions.get(WA)).toEqual({ flow: "idle" });
+    // Sin resultados aun no conecta.
+    expect(transport.allText().toLowerCase()).toContain("no encontramos");
   });
 });
 
@@ -890,5 +890,30 @@ describe("comandos y eventos raros", () => {
     await handleUpdate({ basura: true }, deps);
 
     expect(transport.sent).toHaveLength(0);
+  });
+});
+
+describe("mascota encontrada (Slice 2): stub honesto de conexion en WhatsApp", () => {
+  it("elegir una mascota encontrada responde 'unavailable' (sin paridad HTTP hoy) sin crashear", async () => {
+    // El adaptador de WhatsApp corre la MISMA maquina que Telegram: la rama ENCONTRADOR
+    // de mascota emite connect_found_pet. El cliente HTTP de WhatsApp aun NO tiene
+    // paridad para esa ruta, asi que el efecto se resuelve 'unavailable' de forma segura
+    // (copy honesta, sin invitar a un reintento enganoso).
+    const backend = new FakeBackend({ petResults: [publicPetFixture({ nombre: "Firulais" })] });
+    const { deps, transport, sessions } = makeDeps(backend);
+
+    await send(
+      deps,
+      WA,
+      BUTTON.rescatadoMascota,
+      BUTTON.roleFinderPet,
+      "Firulais",
+      "1",
+    );
+
+    // Copy de 'unavailable': no pudimos contactar al dueno.
+    expect(transport.allText().toLowerCase()).toContain("no pudimos contactar");
+    // Vuelve a idle sin colgar a la persona.
+    expect(sessions.get(WA)).toEqual({ flow: "idle" });
   });
 });

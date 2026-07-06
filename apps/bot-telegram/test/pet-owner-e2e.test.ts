@@ -92,20 +92,20 @@ describe("rama DUENO de mascota end-to-end: pregunta rol -> lista -> elige -> co
   });
 });
 
-describe("rama ENCONTRADOR de mascota end-to-end (Slice 1): stub honesto, sin busqueda de persona", () => {
-  it("'Yo la encontré' muestra el stub honesto y NUNCA busca ni reporta a una persona", async () => {
-    const backend = new FakeBackend();
-    const { deps, transport, sessions } = makeDeps(backend);
+describe("rama ENCONTRADOR de mascota end-to-end (Slice 2): busca mascotas, NUNCA personas", () => {
+  it("'Yo la encontré' entra a la busqueda de MASCOTAS y NUNCA busca ni reporta a una persona", async () => {
+    const backend = new FakeBackend({ petResults: [] });
+    const { deps, transport } = makeDeps(backend);
 
-    await send(deps, BUTTON.rescatadoMascota, BUTTON.roleFinderPet);
+    await send(deps, BUTTON.rescatadoMascota, BUTTON.roleFinderPet, "Firulais");
 
-    // Copy honesta de "todavia no disponible".
-    expect(transport.allText().toLowerCase()).toMatch(/no esta disponible|terminando/);
-    // NUNCA arranca la busqueda de personas ni reporta a una persona (trap latente).
+    // Busca MASCOTAS (no personas) y jamas reporta/marca a una persona (trap latente).
+    expect(backend.petSearchCalls).toHaveLength(1);
     expect(backend.searchCalls).toHaveLength(0);
     expect(backend.reportRescatadoCalls).toHaveLength(0);
     expect(backend.markFoundCalls).toHaveLength(0);
-    expect(backend.markPetFoundCalls).toHaveLength(0);
-    expect(sessions.get(CHAT)).toEqual({ flow: "idle" });
+    // Sin resultados aun no conecta: mensaje honesto.
+    expect(transport.allText().toLowerCase()).toContain("no encontramos");
+    expect(backend.connectFoundPetCalls).toHaveLength(0);
   });
 });

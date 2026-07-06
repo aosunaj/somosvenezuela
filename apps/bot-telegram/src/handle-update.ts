@@ -897,6 +897,19 @@ async function executeEffect(
         return { type: "report_rescatado", status: "failed" };
       }
     }
+    case "connect_found_pet": {
+      try {
+        // El FINDER conecta con el DUENO de la mascota encontrada (Slice 2). El backend
+        // abre la sesion, pre-acepta al finder y notifica al dueno con un codigo; NO se
+        // comparte contacto. Pasamos el canal para correlacionar al finder por su canal.
+        const status = await backend.connectFoundPet(effect.petId, channel);
+        return { type: "connect_found_pet", status };
+      } catch {
+        // El cliente ya traduce los fallos a 'failed'; este catch es defensa extra:
+        // cualquier fallo se modela como 'failed' (mensaje generico, guardrail #1).
+        return { type: "connect_found_pet", status: "failed" };
+      }
+    }
   }
 }
 

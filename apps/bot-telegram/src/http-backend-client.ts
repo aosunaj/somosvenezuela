@@ -14,6 +14,7 @@ import {
   type ActiveRelayInfo,
   type BackendClient,
   type ChannelIdentity,
+  type ConnectFoundPetStatus,
   type PublicPersonResult,
   type PublicPetResult,
   type RescatadoStatus,
@@ -608,6 +609,43 @@ export class HttpBackendClient implements BackendClient {
         return "failed";
       }
       return parsed.data.outcome;
+    } catch {
+      return "failed";
+    }
+  }
+
+  /** Schema for POST /pets/:id/found-connect response. */
+  static readonly #connectFoundPetResponseSchema = z.object({
+    status: z.enum(["requested", "unavailable", "failed"]),
+  });
+
+  async connectFoundPet(
+    petId: string,
+    channel: ChannelIdentity,
+  ): Promise<ConnectFoundPetStatus> {
+    try {
+      const res = await this.#fetch(
+        `${this.#baseUrl}/pets/${encodeURIComponent(petId)}/found-connect`,
+        {
+          method: "POST",
+          // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+          headers: this.#modelBHeaders(),
+          // Solo enviamos el id publico de la mascota (en la URL) y el canal del finder.
+          // NUNCA contact_id: el backend resuelve el vinculo por canal (guardrail #1).
+          body: JSON.stringify({
+            channel: { plataforma: channel.plataforma, chatId: channel.chatId },
+          }),
+        },
+      );
+      if (!res.ok) {
+        return "failed";
+      }
+      const json: unknown = await res.json();
+      const parsed = HttpBackendClient.#connectFoundPetResponseSchema.safeParse(json);
+      if (!parsed.success) {
+        return "failed";
+      }
+      return parsed.data.status;
     } catch {
       return "failed";
     }

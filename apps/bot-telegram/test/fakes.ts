@@ -7,6 +7,7 @@ import {
   type ChannelIdentity,
   type ForwardRelayCall as ForwardRelayCallType,
   type PublicPersonResult,
+  type ConnectFoundPetStatus,
   type PublicPetResult,
   type RescatadoStatus,
   type ReunionConsentStatus,
@@ -229,6 +230,16 @@ interface FakeBackendOptions {
   readonly reportRescatadoStatus?: RescatadoStatus;
   /** Si true, `reportRescatado` lanza un error generico. */
   readonly failReportRescatado?: boolean;
+  /** Estado que devuelve `connectFoundPet` (por defecto 'requested'). */
+  readonly connectFoundPetStatus?: ConnectFoundPetStatus;
+  /** Si true, `connectFoundPet` lanza un error generico (probar el fallback 'failed'). */
+  readonly failConnectFoundPet?: boolean;
+}
+
+/** Captura de una llamada a connectFoundPet. */
+export interface ConnectFoundPetCall {
+  readonly petId: string;
+  readonly channel: ChannelIdentity;
 }
 
 /** Captura de una llamada a reportRescatado. */
@@ -254,6 +265,7 @@ export class FakeBackend implements BackendClient {
   readonly closeRelayCalls: CloseRelayCall[] = [];
   readonly sweepConsentCalls: number[] = [];
   readonly reportRescatadoCalls: ReportRescatadoCall[] = [];
+  readonly connectFoundPetCalls: ConnectFoundPetCall[] = [];
   /** Cuenta cuantas veces se llamo a cada lectura de mapa (sin argumentos). */
   listZonesCalls = 0;
   listNeedsCalls = 0;
@@ -449,6 +461,17 @@ export class FakeBackend implements BackendClient {
       throw new Error("backend caido (sintetico)");
     }
     return this.#opts.reportRescatadoStatus ?? "queued";
+  }
+
+  async connectFoundPet(
+    petId: string,
+    channel: ChannelIdentity,
+  ): Promise<ConnectFoundPetStatus> {
+    this.connectFoundPetCalls.push({ petId, channel });
+    if (this.#opts.failConnectFoundPet === true) {
+      throw new Error("backend caido (sintetico)");
+    }
+    return this.#opts.connectFoundPetStatus ?? "requested";
   }
 }
 

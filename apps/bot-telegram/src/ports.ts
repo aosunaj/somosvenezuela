@@ -270,6 +270,15 @@ export interface BackendClient {
    * PRIVACIDAD: solo se pasa el id publico de la persona; sin PII de contacto.
    */
   reportRescatado(personId: string, channel: ChannelIdentity): Promise<RescatadoStatus>;
+  /**
+   * Conexion de MASCOTA encontrada (Slice 2): el FINDER (por su canal) informa que
+   * encontro una mascota registrada y el backend la conecta con el DUENO de forma
+   * AUTOMATICA (consentimiento bilateral + relay). NO se comparte contacto aqui: el
+   * backend abre la sesion, pre-acepta al finder y notifica al dueno con un codigo.
+   *
+   * PRIVACIDAD: solo se pasa el id publico de la mascota; sin PII de contacto.
+   */
+  connectFoundPet(petId: string, channel: ChannelIdentity): Promise<ConnectFoundPetStatus>;
 }
 
 /**
@@ -282,6 +291,16 @@ export type RescatadoStatus =
   | "consent_pending"
   | "operator_queue"
   | "failed";
+
+/**
+ * Estado que el backend devuelve al FINDER tras iniciar la conexion de una mascota
+ * encontrada (POST /pets/:id/found-connect). Espeja `connect_found_pet` de la maquina.
+ * Sin contacto (guardrail #1):
+ *   - 'requested'   : se abrio la conexion y se aviso al dueno; se espera su respuesta.
+ *   - 'unavailable' : no se pudo contactar al dueno (sin dueno, sin canal, o auto-conexion).
+ *   - 'failed'      : no se pudo iniciar (fallo transitorio). Mensaje generico.
+ */
+export type ConnectFoundPetStatus = "requested" | "unavailable" | "failed";
 
 // ── Almacen de sesiones ──────────────────────────────────────────────────────
 

@@ -385,6 +385,18 @@ async function executeEffect(
       // (judgment-day FIX C). Paridad HTTP real queda para un follow-up dedicado.
       return { type: "report_rescatado", status: "unavailable" };
     }
+    case "connect_found_pet": {
+      // Slice 2 (mascota encontrada -> conectar con el dueno): la maquina compartida
+      // puede emitir este efecto para CUALQUIER adaptador (WhatsApp corre la MISMA
+      // maquina que Telegram). El cliente HTTP de WhatsApp (Modelo B) todavia NO tiene
+      // paridad con el de Telegram para POST /pets/:id/found-connect (ver ports.ts:
+      // BackendClient no expone `connectFoundPet` aqui). Resolvemos 'unavailable' de
+      // forma SEGURA (nunca lanzamos, nunca colgamos a la persona): distinto de
+      // 'failed', este canal NO va a procesar la conexion hoy, asi que la copy es
+      // honesta en vez de invitar a un reintento enganoso. Paridad HTTP real queda
+      // para un follow-up dedicado (mismo criterio que report_rescatado).
+      return { type: "connect_found_pet", status: "unavailable" };
+    }
   }
 }
 
