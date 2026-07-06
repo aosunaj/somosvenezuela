@@ -19,7 +19,9 @@ import { registerNeedRoutes } from "./routes/needs.js";
 import { registerRegisterLinkedRoutes } from "./routes/register-linked.js";
 import { registerDeleteSecureRoutes } from "./routes/delete-secure.js";
 import { registerMarkFoundSecureRoutes } from "./routes/mark-found-secure.js";
+import { registerPetMarkFoundSecureRoutes } from "./routes/pet-mark-found-secure.js";
 import { registerPersonsMineRoutes } from "./routes/persons-mine.js";
+import { registerPetsMineRoutes } from "./routes/pets-mine.js";
 import { registerNotificationsRoutes } from "./routes/notifications.js";
 import { registerMatchRoutes } from "./routes/matches.js";
 import { registerReunionRoutes } from "./routes/reunion.js";
@@ -121,6 +123,18 @@ export async function buildApp(
   registerPersonsMineRoutes(app, {
     channelLinkRepo: deps.channelLinkRepo,
     personRepo: deps.personRepo,
+  });
+  // Rescatado seguro de MASCOTA por canal (Slice 1): el dueno marca su mascota como
+  // encontrada. Sin auditoria (el equivalente para mascotas queda para el Slice 2).
+  registerPetMarkFoundSecureRoutes(app, {
+    channelLinkRepo: deps.channelLinkRepo,
+    secureDeleteRepo: deps.secureDeleteRepo,
+    petRepo: deps.petRepo,
+  });
+  // "Mis mascotas" por canal: el dueno lista las suyas para marcar sin codigos.
+  registerPetsMineRoutes(app, {
+    channelLinkRepo: deps.channelLinkRepo,
+    petRepo: deps.petRepo,
   });
   registerNotificationsRoutes(app, {
     notificationRepo: deps.notificationRepo,
