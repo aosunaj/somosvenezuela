@@ -443,6 +443,11 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         .from("matches")
         .select("*")
         .eq("estado_revision", "propuesto")
+        // FIX 3: la cola de revision humana es SOLO de PERSONAS. Los matches de mascota
+        // encontrada nacen con person_id null (pet_id set, sin busqueda formal) y su
+        // unica puerta es el consentimiento bilateral, NO un operador. Sin este filtro
+        // se acumulaban aqui sin poder cerrarse. person_id IS NOT NULL los excluye.
+        .not("person_id", "is", null)
         // Mayor score primero (mas probable); a igualdad, los mas antiguos antes.
         .order("score", { ascending: false })
         .order("created_at", { ascending: true })

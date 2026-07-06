@@ -72,6 +72,8 @@ function makeFakeClient(
     let updateValues: Record<string, unknown> | null = null;
     let idFilter: string | null = null;
     let selectedColumns: string[] | null = null;
+    // FIX 3: true si la consulta filtra `.not('person_id', 'is', null)` (solo personas).
+    let notPersonIdNull = false;
     // Precondiciones eq (mas alla de id) acumuladas para la UPDATE con guarda.
     const updateEqFilters: Record<string, unknown> = {};
 
@@ -152,7 +154,17 @@ function makeFakeClient(
         else if (mode === "update") updateEqFilters[column] = value;
         return builder;
       },
-      returns: () => Promise.resolve({ data: matchRow ? [matchRow] : [], error: null }),
+      // FIX 3: PostgREST `.not(col, op, value)`. Registramos el filtro person_id IS NOT
+      // NULL para que `.returns()` excluya (como haria la BD) un match sin person_id.
+      not: (column: string, op: string) => {
+        if (column === "person_id" && op === "is") notPersonIdNull = true;
+        return builder;
+      },
+      returns: () => {
+        const excluded =
+          notPersonIdNull && matchRow !== null && (matchRow as MatchRow).person_id === null;
+        return Promise.resolve({ data: matchRow && !excluded ? [matchRow] : [], error: null });
+      },
       single: () => {
         const row: MatchRow = {
           id: MATCH_ID,
@@ -309,6 +321,32 @@ describe("matchRepo.listPendingWithContext", () => {
     expect(json).not.toContain("contact_id");
     expect(json).not.toContain("buscador_contact_id");
     expect(json).not.toContain(CONTACT_ID);
+  });
+
+  // FIX 3: la cola de revision humana es SOLO de personas. Un match de mascota
+  // encontrada nace con person_id null (pet_id set, sin busqueda formal) y no debe
+  // aparecer en la cola del operador de personas, donde se acumularia sin cerrarse.
+  it("un match de mascota encontrada (person_id null) NO aparece en la cola de revision", async () => {
+    const petMatchRow: MatchRow = {
+      ...baseMatchRow,
+      search_id: null,
+      person_id: null,
+      pet_id: "f0000000-0000-4000-8000-000000000001",
+    };
+    const repo = createMatchRepo(makeFakeClient(petMatchRow, emptyCapture()));
+
+    const result = await repo.listPendingWithContext();
+
+    expect(result).toHaveLength(0);
+  });
+
+  it("un match de persona (person_id no null) SI aparece en la cola de revision", async () => {
+    const repo = createMatchRepo(makeFakeClient(baseMatchRow, emptyCapture()));
+
+    const result = await repo.listPendingWithContext();
+
+    expect(result).toHaveLength(1);
+    expect(result[0]?.candidate?.nombre).toBe("Persona Sintetica");
   });
 });
 
