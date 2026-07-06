@@ -52,7 +52,7 @@ export interface RespondConsentInput {
 
 /** Dependencias del servicio. */
 export interface RespondConsentDeps {
-  readonly consentRepo: Pick<ConsentRepo, "acceptConsent">;
+  readonly consentRepo: Pick<ConsentRepo, "acceptConsent" | "declineConsent">;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
   readonly auditRepo: Pick<AuditRepo, "writeConsentStateChange">;
   readonly relayRepo: Pick<RelayRepo, "getActiveRelay">;
@@ -74,6 +74,12 @@ export async function respondConsent(
   const otherChannelId = party === "searcher" ? registrantChannelId : searcherChannelId;
 
   if (action === "decline") {
+    // Durabilidad del "no": terminar la sesión en la fila (state='declined') ANTES de
+    // notificar, para que el rechazo quede firme aunque la notificación falle. Sin esto
+    // la sesión seguiría 'pending' y un /aceptar posterior reconectaría con quien fue
+    // rechazado (findPendingByRegistrantChannel la volvería a ofrecer).
+    await deps.consentRepo.declineConsent(consentId);
+
     // El que declina → notificar al otro que ya no sigue
     await deps.notificationRepo.create({
       channel_id: otherChannelId,

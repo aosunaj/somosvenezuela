@@ -157,6 +157,14 @@ export interface ConsentRepo {
   markConsentExpired(consentId: string): Promise<void>;
 
   /**
+   * Sets state='declined' (TERMINAL) for the given consent_session id — el "no" de
+   * una parte queda firme y durable. Sin esto la fila seguiría 'pending' y
+   * findPendingByRegistrantChannel la volvería a ofrecer a un /aceptar posterior,
+   * reconectando con la parte que fue rechazada.
+   */
+  declineConsent(consentId: string): Promise<void>;
+
+  /**
    * Devuelve los channel_id (searcher/registrant) de la consent_session dada, o null
    * si no existe. La ruta /consent/:id/respond lo usa para derivar SERVER-SIDE qué
    * parte es el canal que responde, sin confiar en lo que declare el cliente (B5).
@@ -337,6 +345,21 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
 
       if (error) {
         throw new DbError(`markConsentExpired falló: ${error.message}`, error.code);
+      }
+    },
+
+    async declineConsent(consentId: string): Promise<void> {
+      // UPDATE consent_sessions SET state='declined' WHERE id=consentId
+      const { error } = await (client
+        .from("consent_sessions")
+        .update({ state: CONSENT_SESSION_STATES.DECLINED })
+        .eq("id", consentId) as unknown as Promise<{
+        data: null;
+        error: { message: string; code?: string } | null;
+      }>);
+
+      if (error) {
+        throw new DbError(`declineConsent falló: ${error.message}`, error.code);
       }
     },
 
