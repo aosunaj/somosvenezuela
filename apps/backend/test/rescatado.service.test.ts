@@ -163,6 +163,24 @@ describe("reportRescatado — auto-conexion (adulto, vivo, dueno en canal)", () 
     const sinCodigo = mensaje.replace(CONSENT_ID, "");
     expect(sinCodigo).not.toMatch(/\+?\d{7,}/);
   });
+
+  it("registrante con estado 'encontrada_viva' tambien auto-conecta (allow-list)", async () => {
+    const deps = makeDeps({ registrantEstado: "encontrada_viva" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
+  });
+
+  it("registrante con estado 'encontrada_herida' tambien auto-conecta (allow-list)", async () => {
+    const deps = makeDeps({ registrantEstado: "encontrada_herida" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
+  });
 });
 
 // ── Gates obligatorios → human_review (NUNCA auto-conecta) ────────────────────
@@ -223,6 +241,44 @@ describe("reportRescatado — gates obligatorios (human_review, sin consent)", (
     expect(deps.personRepo.isMinorById).toHaveBeenCalled();
     // El gate de menor corta ANTES de resolver el estado.
     expect(deps.personRepo.getEstadoById).not.toHaveBeenCalled();
+  });
+
+  it("registrante reunida (caso ya resuelto) → human_review; NO abre consent, NO crea match, NO notifica", async () => {
+    // Allow-list fail-closed: un caso 'reunida' ya esta cerrado, no debe re-auto-conectar
+    // ni re-notificar a una familia cuyo caso ya se resolvio.
+    const deps = makeDeps({ registrantEstado: "reunida" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("registrante a_salvo (caso ya resuelto) → human_review; NO abre consent, NO crea match, NO notifica", async () => {
+    // Mismo razonamiento que 'reunida': 'a_salvo' es un caso ya resuelto (guardrail #4).
+    const deps = makeDeps({ registrantEstado: "a_salvo" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("estado null (persona no encontrada) → human_review; NO abre consent, NO crea match, NO notifica (fail-closed)", async () => {
+    // Allow-list fail-closed: cualquier estado no reconocido (incluido null) va a
+    // revision humana, nunca auto-conecta.
+    const deps = makeDeps({ registrantEstado: null });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 });
 

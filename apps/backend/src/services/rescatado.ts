@@ -18,8 +18,9 @@ import type {
 // GATES OBLIGATORIOS (van a human_review, NUNCA auto-conectan):
 //   1. Registrante (persona encontrada) MENOR (isMinorById, conservador).
 //   2. Buscador (finder) MENOR, o su contact_id NO se resuelve (fail-closed).
-//   3. Registrante con estado 'fallecida' (una muerte solo llega aqui verificada —
-//      rules.ts assertEstadoASalvoValido / esFallecidaValida; aun asi, jamas auto).
+//   3. Registrante con estado FUERA de la allow-list CONNECTABLE_ESTADOS (ver mas
+//      abajo): casos ya resueltos ('reunida', 'a_salvo'), fallecidos ('fallecida',
+//      guardrail #3) y cualquier estado desconocido/null van a revision humana.
 // Fuera de esos gates: se AUTO-CONECTA por consentimiento bilateral + relay.
 //
 // El consentimiento explicito del dueno (/aceptar) + el relay SIN telefono ES la
@@ -31,6 +32,20 @@ import type {
 //   gate de dominio para cualquier setter externo.
 // PRIVACIDAD (guardrail #1): ningun payload contiene PII (telefono, chat_id real).
 //   channel_id son UUIDs internos; al dueno solo le llega el consent_id (codigo).
+
+/**
+ * Allow-list (fail-closed) de estados desde los que un registrante PUEDE auto-conectarse
+ * con quien lo encontro: activamente desaparecido o recien encontrado, todavia sin
+ * resolver. Cualquier otro valor (resuelto: 'reunida'/'a_salvo'; fallecido: 'fallecida',
+ * guardrail #3; o desconocido/null) va SIEMPRE a human_review, nunca auto-conecta. Un
+ * caso ya resuelto ('reunida'/'a_salvo') no debe re-auto-conectar ni re-notificar a una
+ * familia cuyo caso ya se cerro.
+ */
+const CONNECTABLE_ESTADOS: ReadonlySet<string> = new Set([
+  "desaparecida",
+  "encontrada_viva",
+  "encontrada_herida",
+]);
 
 export type RescatadoOutcome =
   | "queued"
@@ -109,12 +124,14 @@ export async function reportRescatado(
     return { outcome: "human_review" };
   }
 
-  // ── Gate 3: registrante fallecida (nunca auto-conecta). ──────────────────────
+  // ── Gate 3: estado del registrante fuera de la allow-list (nunca auto-conecta). ──
   // El estado se resuelve SERVER-SIDE desde la persona (el caller solo manda personId):
-  // el gate no puede depender de un campo del input que el bot nunca envia. Una muerte
-  // solo llega aqui verificada (rules.ts), pero aun asi va a revision humana (guardrail #3).
+  // el gate no puede depender de un campo del input que el bot nunca envia. Allow-list
+  // fail-closed: solo 'desaparecida'/'encontrada_viva'/'encontrada_herida' auto-conectan.
+  // 'reunida'/'a_salvo' (caso ya resuelto), 'fallecida' (guardrail #3, muerte verificada
+  // en rules.ts pero aun asi jamas auto) y null/desconocido van a revision humana.
   const registrantEstado = await deps.personRepo.getEstadoById(input.personId);
-  if (registrantEstado === "fallecida") {
+  if (registrantEstado === null || !CONNECTABLE_ESTADOS.has(registrantEstado)) {
     return { outcome: "human_review" };
   }
 
