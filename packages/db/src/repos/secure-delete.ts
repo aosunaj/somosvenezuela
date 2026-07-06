@@ -16,7 +16,7 @@ import { DbError } from "../errors.js";
 //      La rpc cierra relays activos (notifica al otro lado), anonimiza auditoria y
 //      borra el contacto en UNA sola transaccion — garantia de atomicidad real.
 
-/** Fila minima de persona para autorizar el borrado: solo el contacto ligado. */
+/** Fila minima de persona/mascota para autorizar el borrado: solo el contacto ligado. */
 interface PersonContactRow {
   contact_id: string | null;
 }
@@ -27,6 +27,12 @@ export interface SecureDeleteRepo {
    * tiene contacto). Lectura INTERNA minima: no devuelve ningun otro campo.
    */
   getPersonContactId(personId: string): Promise<string | null>;
+  /**
+   * Devuelve el contact_id de una mascota (o null si la mascota no existe o no tiene
+   * contacto). Espeja `getPersonContactId` para autorizar el rescatado seguro de
+   * mascotas por PROPIEDAD del canal. Lectura INTERNA minima: no devuelve mas campos.
+   */
+  getPetContactId(petId: string): Promise<string | null>;
   /**
    * Borra la persona y, si lo tiene, su contacto (arrastrando channels, consent/relay
    * sessions y anonimizando auditoria) de forma ATOMICA via plpgsql rpc.
@@ -46,6 +52,17 @@ export function createSecureDeleteRepo(client: DbClient): SecureDeleteRepo {
         .maybeSingle<PersonContactRow>();
 
       if (error) throw new DbError(`No se pudo resolver la persona: ${error.message}`, error.code);
+      return data?.contact_id ?? null;
+    },
+
+    async getPetContactId(petId: string): Promise<string | null> {
+      const { data, error } = await client
+        .from("pets")
+        .select("contact_id")
+        .eq("id", petId)
+        .maybeSingle<PersonContactRow>();
+
+      if (error) throw new DbError(`No se pudo resolver la mascota: ${error.message}`, error.code);
       return data?.contact_id ?? null;
     },
 
