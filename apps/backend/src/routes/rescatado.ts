@@ -6,6 +6,7 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import type { RescatadoDeps } from "../services/rescatado.js";
 import { reportRescatado } from "../services/rescatado.js";
 import { apiError } from "../errors.js";
+import { sensitiveRouteRateLimit } from "../rate-limit.js";
 import { BOT_SECRET_HEADER, isBotSecretValid } from "../security.js";
 
 // Ruta POST /rescatado (Slice D).
@@ -81,6 +82,9 @@ export function registerRescatadoRoutes(
   typed.route({
     method: "POST",
     url: "/rescatado",
+    // Rate limit ESTRICTO (guardrail #6): operacion sensible por canal. Solo aplica si
+    // el plugin global esta registrado (ver app.ts); en tests sin plugin es un no-op.
+    config: sensitiveRouteRateLimit,
     schema: {
       body: bodySchema,
       response: { 200: responseSchema, 401: errorResponseSchema },
