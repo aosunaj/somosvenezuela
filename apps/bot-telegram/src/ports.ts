@@ -81,6 +81,17 @@ export type ReunionRequestStatus = "requested" | "minor" | "failed";
 export type ReunionDecision = "aceptado" | "rechazado";
 
 /**
+ * Resultado del owner-accept loop Model B (POST /consent/respond-by-channel), que
+ * el REGISTRANTE dispara con /aceptar o /rechazar. Sin PII:
+ *   - 'relay_opened' : ambos aceptaron; quedaron conectados (relay abierto).
+ *   - 'waiting'      : el dueño aceptó pero falta la otra parte.
+ *   - 'declined'     : el dueño rechazó; nada se comparte.
+ *   - 'none'         : no había una consent_session Model B pendiente para este
+ *                      canal → el adaptador cae al flujo Model A (sin cambios).
+ */
+export type ConsentByChannelOutcome = "relay_opened" | "waiting" | "declined" | "none";
+
+/**
  * Estado que el backend devuelve al REGISTRANTE tras su respuesta. Sin contacto:
  *   - 'not_found'        : no habia una solicitud pendiente para este canal.
  *   - 'rejected'         : rechazo registrado; nada se compartio.
@@ -234,6 +245,20 @@ export interface BackendClient {
     decision: ReunionDecision,
     channel: ChannelIdentity,
   ): Promise<ReunionConsentStatus>;
+  /**
+   * OWNER-ACCEPT LOOP (Model B): el REGISTRANTE acepta una consent_session pendiente
+   * por su canal (POST /consent/respond-by-channel, action 'accept'). El backend la
+   * correlaciona por la propiedad del canal y ejecuta el doble opt-in. Devuelve el
+   * outcome para el mensaje al usuario. 'none' = no había sesión Model B → el
+   * adaptador cae al flujo Model A. NUNCA transporta contacto (guardrail #1).
+   */
+  acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome>;
+  /**
+   * OWNER-ACCEPT LOOP (Model B): el REGISTRANTE rechaza la consent_session pendiente
+   * (POST /consent/respond-by-channel, action 'reject'). 'none' = no había sesión
+   * Model B → el adaptador cae al flujo Model A. Sin contacto (guardrail #1).
+   */
+  rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome>;
   listZones(): Promise<readonly PublicZone[]>;
   listNeeds(): Promise<readonly PublicNeed[]>;
   // ── Relay methods (F4, design v3) ─────────────────────────────────────────

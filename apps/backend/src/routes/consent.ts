@@ -4,7 +4,7 @@ import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import type { AppDeps } from "../deps.js";
 import type { ConsentParty } from "db";
-import { respondConsent } from "../services/consent.js";
+import { respondConsent, RESPOND_CONSENT_OUTCOME } from "../services/consent.js";
 import { sweepExpiredConsents } from "../services/sweep.js";
 import { apiError } from "../errors.js";
 import { BOT_SECRET_HEADER, isBotSecretValid, timingSafeEqualString } from "../security.js";
@@ -59,6 +59,52 @@ const DECISION_TO_ACTION = {
 
 const respondResponseSchema = z
   .object({ ok: z.literal(true), rpcResult: z.string().optional() })
+  .strict();
+
+// ── by-channel owner-accept loop (Model B) ──────────────────────────────────
+//
+// POST /consent/respond-by-channel: el REGISTRANTE (dueño) responde /aceptar o
+// /rechazar por comando global, SIN conocer el consent_id. El backend correlaciona
+// su canal con la consent_session pendiente (findPendingByRegistrantChannel) y deriva
+// la parte server-side (siempre 'registrant'). Cierra el bucle del reencuentro Model B
+// (el searcher/finder ya fue pre-aceptado); antes, /aceptar caía SOLO al Model A
+// (revelado de teléfono), así que registrant_accepted nunca se marcaba y el relay
+// nunca abría.
+
+/** Acción del bot en el by-channel loop → acción interna del servicio. */
+const BY_CHANNEL_ACTION_TO_SERVICE = {
+  accept: "accept",
+  reject: "decline",
+} as const;
+
+/**
+ * Schema del body de POST /consent/respond-by-channel. Exportado para tests de
+ * CONTRATO: el cliente del bot debe producir un payload que valide contra este schema.
+ */
+export const respondByChannelBodySchema = z
+  .object({
+    /** Identidad de canal del REGISTRANTE que responde (plataforma + chatId). */
+    channel: z
+      .object({
+        plataforma: plataformaCanalSchema,
+        chatId: z.string().trim().min(1),
+      })
+      .strict(),
+    /** Acción del dueño: aceptar o rechazar la conexión pendiente. */
+    action: z.enum(["accept", "reject"]),
+  })
+  .strict();
+
+/**
+ * Outcome del by-channel loop, sin PII:
+ *   - relay_opened : ambos aceptaron; el relay quedó abierto (el bot: "quedaron conectados").
+ *   - waiting      : el dueño aceptó pero falta la otra parte (el bot: "esperando").
+ *   - declined     : el dueño rechazó; nada se comparte.
+ *   - none         : no había una consent_session Model B pendiente para este canal
+ *                    (el bot cae al flujo Model A sin cambios).
+ */
+const respondByChannelResponseSchema = z
+  .object({ outcome: z.enum(["relay_opened", "waiting", "declined", "none"]) })
   .strict();
 
 const sweepBodySchema = z.object({ serviceToken: z.string() }).strict();
@@ -140,6 +186,88 @@ export function registerConsentRoutes(app: FastifyInstance, deps: AppDeps): void
       );
 
       return reply.code(200).send({ ok: true });
+    },
+  });
+
+  // POST /consent/respond-by-channel — owner-accept loop (Model B).
+  // El dueño (registrante) responde /aceptar o /rechazar por comando global; el
+  // backend correlaciona su canal con la consent_session pendiente y ejecuta el
+  // mismo servicio respondConsent que /consent/:id/respond, con party derivada
+  // server-side (registrant). Si no hay sesión pendiente → outcome 'none' (el bot
+  // cae al flujo Model A). PRIVACIDAD: la respuesta jamás expone PII.
+  typed.route({
+    method: "POST",
+    url: "/consent/respond-by-channel",
+    schema: {
+      body: respondByChannelBodySchema,
+      response: {
+        200: respondByChannelResponseSchema,
+        401: errorResponseSchema,
+      },
+    },
+    handler: async (request, reply) => {
+      // AUTH (Modelo B): fail-closed cuando botSecret está configurado.
+      if (!isBotSecretValid(request.headers[BOT_SECRET_HEADER], deps.botSecret)) {
+        return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
+      }
+
+      const { channel, action } = request.body;
+
+      // 1) Resolver el channel_id interno del dueño. Sin canal → no hay sesión que
+      //    correlacionar: outcome 'none' (el bot cae al Model A, comportamiento previo).
+      const registrantChannelId = await deps.channelLinkRepo.findChannelIdByChannel(
+        channel.plataforma,
+        channel.chatId,
+      );
+      if (registrantChannelId === null) {
+        return reply.code(200).send({ outcome: "none" });
+      }
+
+      // 2) Buscar la consent_session PENDIENTE donde este canal es el registrante y
+      //    aún no aceptó. Sin sesión → 'none'.
+      const pending = await deps.consentRepo.findPendingByRegistrantChannel(
+        registrantChannelId,
+      );
+      if (pending === null) {
+        return reply.code(200).send({ outcome: "none" });
+      }
+
+      // 3) Cargar las dos partes de la sesión (para el routing de notificaciones del
+      //    servicio). Carrera: si desapareció entre 1 y 2 → 'none'.
+      const parties = await deps.consentRepo.getConsentParties(pending.consentId);
+      if (parties === null) {
+        return reply.code(200).send({ outcome: "none" });
+      }
+
+      // 4) Ejecutar el MISMO servicio de doble opt-in, party derivada server-side
+      //    (registrant): nunca confiamos en que el cliente declare su rol (B5).
+      const result = await respondConsent(
+        {
+          consentRepo: deps.consentRepo,
+          notificationRepo: deps.notificationRepo,
+          auditRepo: deps.auditRepo,
+          relayRepo: deps.relayRepo,
+        },
+        {
+          consentId: pending.consentId,
+          party: "registrant",
+          action: BY_CHANNEL_ACTION_TO_SERVICE[action],
+          searcherChannelId: parties.searcherChannelId,
+          registrantChannelId: parties.registrantChannelId,
+        },
+      );
+
+      // 5) Traducir el outcome del servicio al contrato del bot. NOOP (carrera
+      //    idempotente: la sesión se resolvió entre la lectura y el accept) se
+      //    reporta como 'waiting' (la sesión existía; no reabrimos ni afirmamos relay).
+      const outcome =
+        result === RESPOND_CONSENT_OUTCOME.RELAY_OPENED
+          ? "relay_opened"
+          : result === RESPOND_CONSENT_OUTCOME.DECLINED
+            ? "declined"
+            : "waiting";
+
+      return reply.code(200).send({ outcome });
     },
   });
 

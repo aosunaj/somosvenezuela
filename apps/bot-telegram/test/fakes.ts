@@ -5,6 +5,7 @@ import {
   type ActiveRelayInfo,
   type BackendClient,
   type ChannelIdentity,
+  type ConsentByChannelOutcome,
   type ForwardRelayCall as ForwardRelayCallType,
   type PublicPersonResult,
   type ConnectFoundPetStatus,
@@ -234,6 +235,19 @@ interface FakeBackendOptions {
   readonly connectFoundPetStatus?: ConnectFoundPetStatus;
   /** Si true, `connectFoundPet` lanza un error generico (probar el fallback 'failed'). */
   readonly failConnectFoundPet?: boolean;
+  /**
+   * Outcome del owner-accept loop Model B (accept/rejectConsentByChannel). Por
+   * defecto 'none' → el adaptador cae al flujo Model A (comportamiento previo).
+   */
+  readonly consentByChannelOutcome?: ConsentByChannelOutcome;
+  /** Si true, `acceptConsentByChannel`/`rejectConsentByChannel` lanzan (caer al Model A). */
+  readonly failConsentByChannel?: boolean;
+}
+
+/** Captura de una llamada al owner-accept loop by-channel (Model B). */
+export interface ConsentByChannelCall {
+  readonly action: "accept" | "reject";
+  readonly channel: ChannelIdentity;
 }
 
 /** Captura de una llamada a connectFoundPet. */
@@ -266,6 +280,7 @@ export class FakeBackend implements BackendClient {
   readonly sweepConsentCalls: number[] = [];
   readonly reportRescatadoCalls: ReportRescatadoCall[] = [];
   readonly connectFoundPetCalls: ConnectFoundPetCall[] = [];
+  readonly consentByChannelCalls: ConsentByChannelCall[] = [];
   /** Cuenta cuantas veces se llamo a cada lectura de mapa (sin argumentos). */
   listZonesCalls = 0;
   listNeedsCalls = 0;
@@ -397,6 +412,22 @@ export class FakeBackend implements BackendClient {
       throw new Error("backend caido (sintetico)");
     }
     return this.#opts.reunionConsentStatus ?? "accepted_waiting";
+  }
+
+  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+    this.consentByChannelCalls.push({ action: "accept", channel });
+    if (this.#opts.failConsentByChannel === true) {
+      throw new Error("backend caido (sintetico)");
+    }
+    return this.#opts.consentByChannelOutcome ?? "none";
+  }
+
+  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+    this.consentByChannelCalls.push({ action: "reject", channel });
+    if (this.#opts.failConsentByChannel === true) {
+      throw new Error("backend caido (sintetico)");
+    }
+    return this.#opts.consentByChannelOutcome ?? "none";
   }
 
   async listZones(): Promise<readonly PublicZone[]> {

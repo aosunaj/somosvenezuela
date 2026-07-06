@@ -59,6 +59,14 @@ export interface ConsentParties {
   readonly registrantChannelId: string;
 }
 
+/**
+ * Referencia mínima a una consent_session pendiente, devuelta por las búsquedas
+ * by-channel del owner-accept loop (Model B). Solo el id de la sesión; jamás PII.
+ */
+export interface PendingConsentRef {
+  readonly consentId: string;
+}
+
 // ── Interfaz del repositorio ────────────────────────────────────────────────
 
 /** Input para crear una consent_session. */
@@ -155,6 +163,22 @@ export interface ConsentRepo {
    * SELECT searcher_channel_id, registrant_channel_id FROM consent_sessions WHERE id=.
    */
   getConsentParties(consentId: string): Promise<ConsentParties | null>;
+
+  /**
+   * Busca la consent_session PENDIENTE más reciente donde el canal dado es el
+   * REGISTRANTE y aún no aceptó. La usa el owner-accept loop (Model B): cuando el
+   * dueño responde /aceptar por comando global, el backend correlaciona su canal
+   * con la sesión pendiente sin que el cliente declare el consent_id.
+   *
+   * SELECT id FROM consent_sessions
+   *   WHERE registrant_channel_id = channelId
+   *     AND state = 'pending' AND registrant_accepted = false
+   *   ORDER BY created_at DESC LIMIT 1.
+   *
+   * Devuelve null si no hay ninguna (el llamador cae al flujo Model A). Solo el id;
+   * nunca PII.
+   */
+  findPendingByRegistrantChannel(channelId: string): Promise<PendingConsentRef | null>;
 }
 
 // ── Implementación ──────────────────────────────────────────────────────────
@@ -321,6 +345,34 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
         searcherChannelId: data.searcher_channel_id,
         registrantChannelId: data.registrant_channel_id,
       };
+    },
+
+    async findPendingByRegistrantChannel(
+      channelId: string,
+    ): Promise<PendingConsentRef | null> {
+      // SELECT id FROM consent_sessions
+      // WHERE registrant_channel_id = channelId
+      //   AND state = 'pending' AND registrant_accepted = false
+      // ORDER BY created_at DESC LIMIT 1
+      //
+      // 'pending' es el ÚNICO estado no terminal (judgment-r3 item 8). El filtro
+      // registrant_accepted=false evita re-procesar un "sí" ya emitido por el dueño.
+      const { data, error } = await client
+        .from("consent_sessions")
+        .select("id")
+        .eq("registrant_channel_id", channelId)
+        .eq("state", CONSENT_SESSION_STATES.PENDING)
+        .eq("registrant_accepted", false)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`findPendingByRegistrantChannel falló: ${error.message}`, error.code);
+      }
+      if (!data) return null;
+
+      return { consentId: data.id };
     },
   };
 }

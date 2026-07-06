@@ -61,6 +61,8 @@ function makeDeps(): AppDeps {
         searcherChannelId: SEARCHER_CHAN,
         registrantChannelId: REGISTRANT_CHAN,
       }),
+      // Por defecto NO hay sesión Model B pendiente para el canal (el bot cae al Model A).
+      findPendingByRegistrantChannel: vi.fn().mockResolvedValue(null),
     } as unknown as AppDeps["consentRepo"],
     autoMatchThreshold: 0.85,
     serviceToken: "test-token",
@@ -227,6 +229,134 @@ describe("POST /consent/:id/respond — contrato by-channel (B5)", () => {
       },
     });
     expect(res.statusCode).toBe(404);
+  });
+});
+
+describe("POST /consent/respond-by-channel — owner-accept loop (Model B)", () => {
+  const REGISTRANT_CHANNEL = { plataforma: "telegram", chatId: "tg-owner" } as const;
+  const PENDING = { consentId: CONSENT_ID };
+
+  /** Deps con el canal resuelto al REGISTRANTE y una sesión Model B pendiente. */
+  function makeOwnerDeps(): AppDeps {
+    const deps = makeDeps();
+    (deps.channelLinkRepo as { findChannelIdByChannel: ReturnType<typeof vi.fn> })
+      .findChannelIdByChannel.mockResolvedValue(REGISTRANT_CHAN);
+    (deps.consentRepo as { findPendingByRegistrantChannel: ReturnType<typeof vi.fn> })
+      .findPendingByRegistrantChannel.mockResolvedValue(PENDING);
+    return deps;
+  }
+
+  it("401 si falta el header x-bot-secret (Modelo B, fail-closed)", async () => {
+    const deps = makeOwnerDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+      // sin header x-bot-secret
+    });
+    expect(res.statusCode).toBe(401);
+    expect(
+      (deps.consentRepo as { findPendingByRegistrantChannel: ReturnType<typeof vi.fn> })
+        .findPendingByRegistrantChannel,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("400 si action no es accept ni reject", async () => {
+    const app = await buildApp(makeOwnerDeps());
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "quizas" },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it("outcome 'none' cuando el canal no resuelve (cae al Model A)", async () => {
+    const deps = makeOwnerDeps();
+    (deps.channelLinkRepo as { findChannelIdByChannel: ReturnType<typeof vi.fn> })
+      .findChannelIdByChannel.mockResolvedValue(null);
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ outcome: "none" });
+  });
+
+  it("outcome 'none' cuando NO hay una consent_session Model B pendiente", async () => {
+    const deps = makeDeps(); // findPendingByRegistrantChannel → null por defecto
+    (deps.channelLinkRepo as { findChannelIdByChannel: ReturnType<typeof vi.fn> })
+      .findChannelIdByChannel.mockResolvedValue(REGISTRANT_CHAN);
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ outcome: "none" });
+    // No debe intentar aceptar si no hay sesión que resolver.
+    expect(
+      (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> }).acceptConsent,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("accept con sesión pendiente + both_accepted + relay → outcome 'relay_opened' (relay abierto)", async () => {
+    const deps = makeOwnerDeps();
+    (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> })
+      .acceptConsent.mockResolvedValue("both_accepted");
+    (deps.relayRepo as { getActiveRelay: ReturnType<typeof vi.fn> })
+      .getActiveRelay.mockResolvedValue({ relayId: "r-1", otherChannelId: SEARCHER_CHAN });
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ outcome: "relay_opened" });
+    // La parte se deriva server-side: SIEMPRE 'registrant' (nunca la declara el cliente).
+    expect(
+      (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> }).acceptConsent,
+    ).toHaveBeenCalledWith(CONSENT_ID, "registrant");
+  });
+
+  it("accept con sesión pendiente + accepted_one → outcome 'waiting' (falta la otra parte)", async () => {
+    const deps = makeOwnerDeps();
+    (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> })
+      .acceptConsent.mockResolvedValue("accepted_one");
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ outcome: "waiting" });
+  });
+
+  it("reject con sesión pendiente → outcome 'declined' y NO llama acceptConsent", async () => {
+    const deps = makeOwnerDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "reject" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ outcome: "declined" });
+    expect(
+      (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> }).acceptConsent,
+    ).not.toHaveBeenCalled();
   });
 });
 

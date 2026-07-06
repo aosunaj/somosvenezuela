@@ -15,6 +15,7 @@ import {
   type BackendClient,
   type ChannelIdentity,
   type ConnectFoundPetStatus,
+  type ConsentByChannelOutcome,
   type PublicPersonResult,
   type PublicPetResult,
   type RescatadoStatus,
@@ -360,6 +361,50 @@ export class HttpBackendClient implements BackendClient {
     }
     const json: unknown = await res.json();
     return reunionConsentResponseSchema.parse(json).status;
+  }
+
+  /** Schema for POST /consent/respond-by-channel response. */
+  static readonly #consentByChannelResponseSchema = z.object({
+    outcome: z.enum(["relay_opened", "waiting", "declined", "none"]),
+  });
+
+  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+    return this.#respondConsentByChannel(channel, "accept");
+  }
+
+  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+    return this.#respondConsentByChannel(channel, "reject");
+  }
+
+  /**
+   * POST /consent/respond-by-channel (Model B owner-accept loop). El backend
+   * correlaciona la consent_session pendiente por la propiedad del canal y ejecuta
+   * el doble opt-in. Ante cualquier fallo (red/parse/no ok) devuelve 'none' — el
+   * default SEGURO: el adaptador cae al flujo Model A previo, sin doble-manejo.
+   */
+  async #respondConsentByChannel(
+    channel: ChannelIdentity,
+    action: "accept" | "reject",
+  ): Promise<ConsentByChannelOutcome> {
+    try {
+      const res = await this.#fetch(`${this.#baseUrl}/consent/respond-by-channel`, {
+        method: "POST",
+        // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+        headers: this.#modelBHeaders(),
+        body: JSON.stringify({
+          channel: { plataforma: channel.plataforma, chatId: channel.chatId },
+          action,
+        }),
+      });
+      if (!res.ok) return "none";
+      const json: unknown = await res.json();
+      const parsed = HttpBackendClient.#consentByChannelResponseSchema.safeParse(json);
+      if (!parsed.success) return "none";
+      return parsed.data.outcome;
+    } catch {
+      // Red/parse: caer al Model A (comportamiento previo). Nunca colgamos al usuario.
+      return "none";
+    }
   }
 
   async searchPersons(

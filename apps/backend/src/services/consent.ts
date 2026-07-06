@@ -20,6 +20,25 @@ import type { ConsentRepo, NotificationRepo, AuditRepo, RelayRepo } from "db";
 /** Parte que responde al consent. */
 export type ConsentPartyAction = "accept" | "decline";
 
+/**
+ * Resultado de respondConsent, para que el llamador (p. ej. el owner-accept loop
+ * by-channel) traduzca a un mensaje de cara al usuario SIN re-consultar la BD:
+ *   - 'relay_opened' : ambos aceptaron y el relay quedó abierto (confirmado).
+ *   - 'waiting'      : solo una parte aceptó (o both_accepted sin relay confirmado
+ *                      por una carrera): se espera a la otra parte.
+ *   - 'declined'     : la parte declinó; nada se comparte.
+ *   - 'noop'         : idempotente (sesión ya resuelta/expirada); sin efecto nuevo.
+ */
+export const RESPOND_CONSENT_OUTCOME = {
+  RELAY_OPENED: "relay_opened",
+  WAITING: "waiting",
+  DECLINED: "declined",
+  NOOP: "noop",
+} as const;
+
+export type RespondConsentOutcome =
+  (typeof RESPOND_CONSENT_OUTCOME)[keyof typeof RESPOND_CONSENT_OUTCOME];
+
 /** Input para responder a una sesion de consentimiento. */
 export interface RespondConsentInput {
   readonly consentId: string;
@@ -42,11 +61,15 @@ export interface RespondConsentDeps {
 /**
  * Procesa la respuesta (accept/decline) de una parte a una consent_session.
  * No lanza si hay no_op (idempotente). Lanza si el rpc falla.
+ *
+ * Devuelve el outcome (RespondConsentOutcome) para que el llamador comunique el
+ * estado al usuario sin re-consultar la BD. La ruta /consent/:id/respond ignora
+ * el valor (responde { ok: true }); el owner-accept loop by-channel lo usa.
  */
 export async function respondConsent(
   deps: RespondConsentDeps,
   input: RespondConsentInput,
-): Promise<void> {
+): Promise<RespondConsentOutcome> {
   const { consentId, party, action, searcherChannelId, registrantChannelId } = input;
   const otherChannelId = party === "searcher" ? registrantChannelId : searcherChannelId;
 
@@ -73,7 +96,7 @@ export async function respondConsent(
       party,
     }).catch(() => undefined);
 
-    return;
+    return RESPOND_CONSENT_OUTCOME.DECLINED;
   }
 
   // action === "accept"
@@ -81,7 +104,7 @@ export async function respondConsent(
 
   if (rpcResult === "no_op") {
     // Idempotente: sesion ya resuelta, expirada, o segunda accept concurrente tardía.
-    return;
+    return RESPOND_CONSENT_OUTCOME.NOOP;
   }
 
   if (rpcResult === "accepted_one") {
@@ -94,7 +117,7 @@ export async function respondConsent(
       newState: "pending",
       party,
     }).catch(() => undefined);
-    return;
+    return RESPOND_CONSENT_OUTCOME.WAITING;
   }
 
   // rpcResult === "both_accepted"
@@ -105,8 +128,9 @@ export async function respondConsent(
 
   if (!relay) {
     // both_accepted pero sin relay confirmado → no notificar apertura de relay.
-    // El otro hilo que SÍ tiene el relay ya enviará la notificación.
-    return;
+    // El otro hilo que SÍ tiene el relay ya enviará la notificación. Para el llamador
+    // es "esperando": este hilo no abrió el relay observable.
+    return RESPOND_CONSENT_OUTCOME.WAITING;
   }
 
   // Relay confirmado → notificar apertura de relay a AMBAS partes.
@@ -138,4 +162,6 @@ export async function respondConsent(
     newState: "both_accepted",
     party,
   }).catch(() => undefined);
+
+  return RESPOND_CONSENT_OUTCOME.RELAY_OPENED;
 }
