@@ -196,8 +196,12 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
   //                       (404 = sin relay; el cliente lo interpreta como null).
   //   - /relay/:id/forward : body { text, channel:{plataforma,chatId} } -> { ok:true }.
   //
-  // NO exigen x-bot-secret (mismo criterio que el cliente F4): la autorizacion del
-  // forward es la PERTENENCIA al relay (el emisor debe ser una de las dos partes).
+  // AUTH (Modelo B): AMBAS exigen el secreto compartido x-bot-secret (fail-closed
+  // cuando esta configurado), igual que el resto de rutas Model B (close/reveal/
+  // consent). El backend es publico y {plataforma,chatId} NO es un secreto: sin
+  // este gate, cualquiera podria enumerar relays activos (/active) o inyectar
+  // mensajes en un relay ajeno (/forward). La PERTENENCIA al relay sigue siendo la
+  // segunda barrera del forward (el emisor debe ser una de las dos partes).
 
   // POST /relay/active — devuelve el relay activo del canal, o 404 si no hay.
   typed.route({
@@ -207,10 +211,16 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
       body: channelBodySchema,
       response: {
         200: z.object({ relayId: z.string(), otherChannelId: z.string() }).strict(),
+        401: errorResponseSchema,
         404: errorResponseSchema,
       },
     },
     handler: async (request, reply) => {
+      // AUTH (Modelo B): fail-closed cuando botSecret está configurado.
+      if (!isBotSecretValid(request.headers[BOT_SECRET_HEADER], deps.botSecret)) {
+        return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
+      }
+
       const { plataforma, chatId } = request.body;
 
       // Resolver el channel_id interno del canal que consulta. Sin canal resuelto no
@@ -246,11 +256,18 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
       response: {
         200: z.object({ ok: z.literal(true) }).strict(),
         400: errorResponseSchema,
+        401: errorResponseSchema,
         403: errorResponseSchema,
         404: errorResponseSchema,
       },
     },
     handler: async (request, reply) => {
+      // AUTH (Modelo B): fail-closed cuando botSecret está configurado. Sin este gate
+      // cualquiera podria inyectar mensajes en un relay ajeno (el backend es publico).
+      if (!isBotSecretValid(request.headers[BOT_SECRET_HEADER], deps.botSecret)) {
+        return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
+      }
+
       const { id: relayId } = request.params;
       const { text, channel } = request.body;
 

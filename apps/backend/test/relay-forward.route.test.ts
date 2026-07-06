@@ -15,6 +15,10 @@ const RELAY_ID = "e0000001-0000-4000-8000-000000000001";
 const CALLER_CHANNEL_ID = "c0000001-0000-4000-8000-000000000001";
 const OTHER_CHANNEL_ID = "c0000002-0000-4000-8000-000000000002";
 const CHAT_ID = "tg-12345";
+// Secreto compartido bot<->backend (Modelo B). El test lo inyecta en deps y lo
+// envia en el header x-bot-secret de las requests que deben pasar la auth.
+const BOT_SECRET = "test-bot-secret";
+const BOT_HEADERS = { "x-bot-secret": BOT_SECRET };
 
 function makeDeps(): AppDeps {
   return {
@@ -66,11 +70,40 @@ function makeDeps(): AppDeps {
 }
 
 describe("POST /relay/active", () => {
+  it("401 si falta el header x-bot-secret (Modelo B, fail-closed)", async () => {
+    const deps = makeDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/relay/active",
+      payload: { plataforma: "telegram", chatId: CHAT_ID },
+      // sin header x-bot-secret
+    });
+    expect(res.statusCode).toBe(401);
+    // No debe consultar el relay del canal si la auth falla (enumeracion cerrada).
+    expect(
+      (deps.relayRepo as { getActiveRelay: ReturnType<typeof vi.fn> }).getActiveRelay,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("401 si el header x-bot-secret es incorrecto", async () => {
+    const deps = makeDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/relay/active",
+      headers: { "x-bot-secret": "secreto-equivocado" },
+      payload: { plataforma: "telegram", chatId: CHAT_ID },
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
   it("200 con { relayId, otherChannelId } cuando el canal tiene un relay activo", async () => {
     const app = await buildApp(makeDeps());
     const res = await app.inject({
       method: "POST",
       url: "/relay/active",
+      headers: BOT_HEADERS,
       payload: { plataforma: "telegram", chatId: CHAT_ID },
     });
     expect(res.statusCode).toBe(200);
@@ -85,6 +118,7 @@ describe("POST /relay/active", () => {
     const res = await app.inject({
       method: "POST",
       url: "/relay/active",
+      headers: BOT_HEADERS,
       payload: { plataforma: "telegram", chatId: CHAT_ID },
     });
     expect(res.statusCode).toBe(404);
@@ -98,6 +132,7 @@ describe("POST /relay/active", () => {
     const res = await app.inject({
       method: "POST",
       url: "/relay/active",
+      headers: BOT_HEADERS,
       payload: { plataforma: "telegram", chatId: CHAT_ID },
     });
     expect(res.statusCode).toBe(404);
@@ -105,12 +140,40 @@ describe("POST /relay/active", () => {
 });
 
 describe("POST /relay/:id/forward", () => {
+  it("401 si falta el header x-bot-secret (Modelo B, fail-closed)", async () => {
+    const deps = makeDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/relay/${RELAY_ID}/forward`,
+      payload: { text: "hola", channel: { plataforma: "telegram", chatId: CHAT_ID } },
+      // sin header x-bot-secret
+    });
+    expect(res.statusCode).toBe(401);
+    // No debe inyectar nada en la cola si la auth falla (inyeccion cerrada).
+    expect(deps.notificationRepo.create as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+  });
+
+  it("401 si el header x-bot-secret es incorrecto", async () => {
+    const deps = makeDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/relay/${RELAY_ID}/forward`,
+      headers: { "x-bot-secret": "secreto-equivocado" },
+      payload: { text: "hola", channel: { plataforma: "telegram", chatId: CHAT_ID } },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(deps.notificationRepo.create as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+  });
+
   it("200 y encola una notificacion al OTRO canal cuando el emisor participa del relay", async () => {
     const deps = makeDeps();
     const app = await buildApp(deps);
     const res = await app.inject({
       method: "POST",
       url: `/relay/${RELAY_ID}/forward`,
+      headers: BOT_HEADERS,
       payload: { text: "Hola, estoy en la plaza norte", channel: { plataforma: "telegram", chatId: CHAT_ID } },
     });
     expect(res.statusCode).toBe(200);
@@ -130,6 +193,7 @@ describe("POST /relay/:id/forward", () => {
     const res = await app.inject({
       method: "POST",
       url: `/relay/${RELAY_ID}/forward`,
+      headers: BOT_HEADERS,
       payload: { text: "hola", channel: { plataforma: "telegram", chatId: CHAT_ID } },
     });
     expect(res.statusCode).toBe(403);
@@ -144,6 +208,7 @@ describe("POST /relay/:id/forward", () => {
     const res = await app.inject({
       method: "POST",
       url: `/relay/${RELAY_ID}/forward`,
+      headers: BOT_HEADERS,
       payload: { text: "hola", channel: { plataforma: "telegram", chatId: CHAT_ID } },
     });
     expect(res.statusCode).toBe(404);
@@ -155,6 +220,7 @@ describe("POST /relay/:id/forward", () => {
     const res = await app.inject({
       method: "POST",
       url: `/relay/${RELAY_ID}/forward`,
+      headers: BOT_HEADERS,
       payload: {
         text: "llamame al 0412-1234567",
         channel: { plataforma: "telegram", chatId: CHAT_ID },

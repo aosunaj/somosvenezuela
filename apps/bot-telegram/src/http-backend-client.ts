@@ -477,7 +477,8 @@ export class HttpBackendClient implements BackendClient {
     try {
       const res = await this.#fetch(`${this.#baseUrl}/relay/active`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+        headers: this.#modelBHeaders(),
         body: JSON.stringify({
           plataforma: channel.plataforma,
           chatId: channel.chatId,
@@ -501,7 +502,8 @@ export class HttpBackendClient implements BackendClient {
       `${this.#baseUrl}/relay/${encodeURIComponent(relayId)}/forward`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+        headers: this.#modelBHeaders(),
         body: JSON.stringify({
           text,
           channel: { plataforma: channel.plataforma, chatId: channel.chatId },
