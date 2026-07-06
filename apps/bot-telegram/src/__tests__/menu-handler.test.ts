@@ -207,19 +207,18 @@ describe("handleMenuCallbackQuery", () => {
     expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/rescatado" }]);
   });
 
-  // Bug corregido (Fase D): antes PET_RESCUED compartia el case con PERSON_RESCUED y
-  // despachaba /rescatado, marcando una PERSONA cuando el usuario tocaba "Mascota
-  // rescatada". Ahora responde un aviso "proximamente" y NUNCA toca datos de persona.
-  it("menu:pet_rescued responde 'proximamente' y NUNCA ejecuta /rescatado", async () => {
-    const { transport, deps, runCalls } = setup();
+  // Slice 1 de mascotas: PET_RESCUED ahora arranca el flujo mark_found_pet por la
+  // maquina (/mascota_rescatada), que pregunta el rol primero. NUNCA ejecuta /rescatado
+  // (eso marcaria a una PERSONA cuando el usuario toca "Mascota rescatada").
+  it("menu:pet_rescued ejecuta /mascota_rescatada por la maquina (nunca /rescatado)", async () => {
+    const { deps, runCalls } = setup();
 
     const result = await handleMenuCallbackQuery(
       makeCallbackQuery(`${MENU_CALLBACK_PREFIX}pet_rescued`),
       deps,
     );
     expect(result).toBe(true);
-    expect(runCalls).toEqual([]);
-    expect(transport.allText().toLowerCase()).toMatch(/pronto|proximamente/);
+    expect(runCalls).toEqual([{ chatId: CHAT_ID, command: "/mascota_rescatada" }]);
   });
 
   it("MENU_CALLBACK_PREFIX debe ser 'menu:'", () => {

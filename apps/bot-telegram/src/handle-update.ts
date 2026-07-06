@@ -17,6 +17,7 @@ import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
   BackendClient,
   ChannelIdentity,
+  ConsentByChannelOutcome,
   ReunionConsentStatus,
   SessionStore,
   TelegramTransport,
@@ -155,6 +156,13 @@ const REUNION_NOTHING_PENDING =
   "No tienes ninguna solicitud de conexion pendiente ahora mismo. Si necesitas algo mas, escribe /ayuda.";
 const REUNION_CONSENT_FAILED =
   "No pudimos registrar tu respuesta ahora mismo. Por favor, intentalo de nuevo en un momento.";
+
+// OWNER-ACCEPT LOOP (Model B): mensajes cuando el REGISTRANTE (dueno) responde a una
+// consent_session pendiente (p. ej. mascota encontrada). Sin PII (guardrail #1).
+const CONSENT_BY_CHANNEL_CONNECTED =
+  "Listo, quedaron conectados. En un momento podran escribirse por aqui de forma segura.";
+const CONSENT_BY_CHANNEL_WAITING = REUNION_ACCEPT_REQUESTED;
+const CONSENT_BY_CHANNEL_DECLINED = REUNION_REJECTED;
 
 // Mensajes del relay (espanol neutral, guardrail #1: sin datos de la otra parte).
 const RELAY_FORWARDED = "Mensaje enviado.";
@@ -631,6 +639,26 @@ async function handleReunionConsent(
   if (!isAccept && !isReject) return false;
 
   const channel: ChannelIdentity = { plataforma: PLATAFORMA, chatId: String(chatId) };
+
+  // MODEL B FIRST (owner-accept loop): el mismo /aceptar|/rechazar debe cerrar una
+  // consent_session pendiente (p. ej. mascota encontrada) donde este canal es el
+  // REGISTRANTE. Si el backend encuentra y resuelve una, respondemos el mensaje
+  // correcto y TERMINAMOS. Solo si NO habia sesion Model B ('none') caemos al flujo
+  // Model A de reencuentro (revelado de telefono), intacto. Ante un fallo del Model B
+  // tambien caemos al Model A: nunca dejamos al usuario sin respuesta (guardrail #1).
+  try {
+    const outcome = isAccept
+      ? await deps.backend.acceptConsentByChannel(channel)
+      : await deps.backend.rejectConsentByChannel(channel);
+    if (outcome !== "none") {
+      await deps.transport.sendMessage(chatId, consentByChannelMessage(outcome));
+      return true;
+    }
+  } catch {
+    // Model B no disponible: caemos al Model A (comportamiento previo).
+  }
+
+  // MODEL A (reencuentro de personas con revelado de contacto): sin cambios.
   const decision = isAccept ? "aceptado" : "rechazado";
   try {
     const status = await deps.backend.reunionConsent(decision, channel);
@@ -640,6 +668,20 @@ async function handleReunionConsent(
     await deps.transport.sendMessage(chatId, REUNION_CONSENT_FAILED);
   }
   return true;
+}
+
+/** Traduce el outcome del owner-accept loop (Model B) a un mensaje calido. */
+function consentByChannelMessage(
+  outcome: Exclude<ConsentByChannelOutcome, "none">,
+): string {
+  switch (outcome) {
+    case "relay_opened":
+      return CONSENT_BY_CHANNEL_CONNECTED;
+    case "waiting":
+      return CONSENT_BY_CHANNEL_WAITING;
+    case "declined":
+      return CONSENT_BY_CHANNEL_DECLINED;
+  }
 }
 
 /** Traduce el estado del consentimiento del registrante a un mensaje calido. */
@@ -806,6 +848,16 @@ async function executeEffect(
         return null;
       }
     }
+    case "list_my_pets": {
+      try {
+        // El dueno lista SUS mascotas para marcar (autoriza por canal). Espeja
+        // list_my_persons: vista del dueno (sin contacto), fallo -> null.
+        const pets = await backend.listMyPets(channel);
+        return { type: "list_my_pets", pets };
+      } catch {
+        return null;
+      }
+    }
     case "list_zones": {
       try {
         // Lectura publica del mapa (sin contacto). El fallo lo gestiona el adaptador.
@@ -847,6 +899,19 @@ async function executeEffect(
         return { type: "mark_found", ok: false };
       }
     }
+    case "mark_found_pet": {
+      try {
+        // El backend autoriza con el vinculo del canal (solo el dueno puede marcar).
+        // Espeja mark_found para mascotas (Slice 1).
+        await backend.markPetFoundByChannel(effect.petId, channel);
+        return { type: "mark_found_pet", ok: true };
+      } catch {
+        // 403 (no es el dueno) y cualquier otro fallo se modelan IGUAL como ok:false:
+        // la maquina muestra MARK_FOUND_PET_FAILED sin revelar si el registro existe
+        // ni de quien es (guardrail #1).
+        return { type: "mark_found_pet", ok: false };
+      }
+    }
     case "request_reunion": {
       try {
         // El BUSCADOR inicia el reencuentro con la persona elegida. El backend pide el
@@ -872,6 +937,19 @@ async function executeEffect(
         // Cualquier fallo se modela como 'failed': mensaje generico, sin revelar si el
         // registro existe ni de quien es (guardrail #1).
         return { type: "report_rescatado", status: "failed" };
+      }
+    }
+    case "connect_found_pet": {
+      try {
+        // El FINDER conecta con el DUENO de la mascota encontrada (Slice 2). El backend
+        // abre la sesion, pre-acepta al finder y notifica al dueno con un codigo; NO se
+        // comparte contacto. Pasamos el canal para correlacionar al finder por su canal.
+        const status = await backend.connectFoundPet(effect.petId, channel);
+        return { type: "connect_found_pet", status };
+      } catch {
+        // El cliente ya traduce los fallos a 'failed'; este catch es defensa extra:
+        // cualquier fallo se modela como 'failed' (mensaje generico, guardrail #1).
+        return { type: "connect_found_pet", status: "failed" };
       }
     }
   }

@@ -61,6 +61,15 @@ export interface ChannelLinkRepo {
     plataforma: PlataformaCanal,
     chatId: string,
   ): Promise<string | null>;
+  /**
+   * Resuelve el canal PREFERENTE (opt_in, el mas antiguo) de un contacto, o null.
+   * Espeja el `preferredChannelId` privado de repos/match.ts (canales con
+   * contact_id=… AND opt_in=true, ordenados por created_at ascendente). La conexion
+   * automatica de mascota encontrada lo usa para saber a que canal notificar al DUENO
+   * a partir de su contact_id, sin exponer PII (guardrail #1: solo devuelve el UUID
+   * interno del canal, nunca el chat_id ni el telefono).
+   */
+  findChannelIdByContact(contactId: string): Promise<string | null>;
 }
 
 /** Construye el helper de vinculo sobre un cliente Supabase de servicio. */
@@ -127,6 +136,24 @@ export function createChannelLinkRepo(client: DbClient): ChannelLinkRepo {
     ): Promise<string | null> {
       const row = await findChannelRow(plataforma, chatId);
       return row?.id ?? null;
+    },
+
+    async findChannelIdByContact(contactId: string): Promise<string | null> {
+      // Canal preferente del contacto: opt_in habilitado y el mas antiguo (created_at
+      // ascendente, limit 1). Mismo criterio que preferredChannelId en repos/match.ts.
+      const { data, error } = await client
+        .from("channels")
+        .select("id")
+        .eq("contact_id", contactId)
+        .eq("opt_in", true)
+        .order("created_at", { ascending: true })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`No se pudo resolver el canal del contacto: ${error.message}`, error.code);
+      }
+      return data?.id ?? null;
     },
   };
 }

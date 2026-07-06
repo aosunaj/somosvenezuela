@@ -1,5 +1,5 @@
 import { edadSchema, personCreateSchema, petCreateSchema } from "../schemas.js";
-import type { OwnedPerson, PersonCreate, PetCreate } from "../schemas.js";
+import type { OwnedPerson, OwnedPet, PersonCreate, PetCreate } from "../schemas.js";
 import { DEFAULT_FUENTE } from "../enums.js";
 import * as M from "./messages.js";
 import {
@@ -42,6 +42,8 @@ const CMD_TO_FLOW: Record<string, FlowChoice> = {
   "/borrar": "delete",
   "/rescatado": "mark_found",
   "/rescatada": "mark_found",
+  "/mascota_rescatada": "mark_found_pet",
+  "/mascota_encontrada": "mark_found_pet",
   "/zonas": "browse_zones",
   "/puntos": "browse_zones",
   "/necesidades": "browse_needs",
@@ -59,6 +61,7 @@ const MENU_TEXT: Record<
   | "browse_needs"
   | "delete"
   | "mark_found"
+  | "mark_found_pet"
   | "help"
 > = {
   [M.BUTTON.registrar.toLowerCase()]: "register",
@@ -68,6 +71,7 @@ const MENU_TEXT: Record<
   [M.BUTTON.zonas.toLowerCase()]: "browse_zones",
   [M.BUTTON.necesidades.toLowerCase()]: "browse_needs",
   [M.BUTTON.rescatado.toLowerCase()]: "mark_found",
+  [M.BUTTON.rescatadoMascota.toLowerCase()]: "mark_found_pet",
   [M.BUTTON.borrar.toLowerCase()]: "delete",
   [M.BUTTON.ayuda.toLowerCase()]: "help",
 };
@@ -196,6 +200,7 @@ type FlowChoice =
   | "browse_needs"
   | "delete"
   | "mark_found"
+  | "mark_found_pet"
   | "help";
 
 function startFlow(choice: FlowChoice): StepResult {
@@ -239,6 +244,13 @@ function startFlow(choice: FlowChoice): StepResult {
         { flow: "mark_found", step: "asking_role" },
         [reply(M.ASK_ROLE_PERSON, M.roleButtons())],
       );
+    case "mark_found_pet":
+      // Slice 1 de mascotas ("pregunta primero"): antes de listar, preguntamos si quien
+      // escribe REGISTRO a la mascota o la ENCONTRO (ver stepAskingRolePet, mas abajo).
+      return result(
+        { flow: "mark_found_pet", step: "asking_role" },
+        [reply(M.ASK_ROLE_PET, M.roleButtonsPet())],
+      );
     case "help":
       return result(initialState, [reply(M.HELP), M.mainMenuReply(M.WELCOME)]);
   }
@@ -280,6 +292,8 @@ export function step(state: ConversationState, input: ConversationInput): StepRe
       return stepDelete(state, input);
     case "mark_found":
       return stepMarkFound(state, input);
+    case "mark_found_pet":
+      return stepMarkFoundPet(state, input);
     default:
       // Red de seguridad: un `flow` que la maquina no modela (estado ajeno
       // deserializado, p. ej. `unified_entry`) NO puede devolver `undefined` y dejar
@@ -1013,6 +1027,22 @@ const ROLE_FINDER_TOKENS: ReadonlySet<string> = new Set([
   "lo encontre yo",
 ]);
 
+// Tokens de rol para MASCOTAS (Slice 1). Espejan ROLE_*_TOKENS con el femenino ("la").
+// Igual criterio: la etiqueta normalizada del boton + variantes naturales sin acento en
+// minuscula, para que el teclado de texto de WhatsApp funcione (no solo el toque).
+const ROLE_OWNER_PET_TOKENS: ReadonlySet<string> = new Set([
+  normalizeToken(M.BUTTON.roleOwnerPet),
+  "la registre",
+  "yo la registre",
+  "registre",
+]);
+const ROLE_FINDER_PET_TOKENS: ReadonlySet<string> = new Set([
+  normalizeToken(M.BUTTON.roleFinderPet),
+  "la encontre",
+  "yo la encontre",
+  "encontre",
+]);
+
 /**
  * Paso EXPLÍCITO (R2-4a): recoge si la persona buscada es menor de edad.
  * Acepta Sí / No. Cualquier otra entrada re-pide. Nunca tiene default silencioso.
@@ -1105,31 +1135,129 @@ type SearchPetsState = Extract<ConversationState, { flow: "search_pets" }>;
 
 function stepSearchPets(state: SearchPetsState, input: FlowInput): StepResult {
   if (input.kind === "effect_result") {
-    if (state.step !== "searching" || input.result.type !== "search_pets") {
-      return result({ flow: "search_pets", step: "query" }, [reply(M.SEARCH_PET_ASK_QUERY)]);
+    // Resultado de la BUSQUEDA de mascotas.
+    if (state.step === "searching" && input.result.type === "search_pets") {
+      const { results } = input.result;
+      // Rama FINDER (intent 'found', Slice 2): tras los resultados se ofrece elegir la
+      // mascota encontrada para conectar con su dueno.
+      if (state.intent === "found") {
+        if (results.length === 0) {
+          // Sin coincidencias: mensaje honesto y vuelta a idle (NO emite conexion).
+          return result(initialState, [reply(M.SEARCH_PET_NO_RESULTS), M.mainMenuReply(M.WELCOME)]);
+        }
+        // Guardamos {id, nombre?} (el nombre de una mascota es OPCIONAL) para la copy.
+        const foundCandidates = results.map((r) =>
+          r.nombre != null ? { id: r.id, nombre: r.nombre } : { id: r.id },
+        );
+        return result(
+          { flow: "search_pets", step: "choosing", intent: "found", foundCandidates },
+          [
+            reply(M.searchPetResults(results)),
+            reply(M.foundPetPickPrompt(results.length), M.pickPersonButtons(results.length)),
+          ],
+        );
+      }
+      // Rama por DEFECTO (buscar mascota, sin intent): mostrar y volver a idle.
+      const text = results.length === 0 ? M.SEARCH_PET_NO_RESULTS : M.searchPetResults(results);
+      return result(initialState, [reply(text), M.mainMenuReply(M.WELCOME)]);
     }
-    const { results } = input.result;
-    const text = results.length === 0 ? M.SEARCH_PET_NO_RESULTS : M.searchPetResults(results);
-    // Tras mostrar resultados volvemos a idle con el menu.
-    return result(initialState, [reply(text), M.mainMenuReply(M.WELCOME)]);
+    // Resultado de la CONEXION con el dueno (finder): mensaje calido segun el estado.
+    if (state.step === "requesting" && input.result.type === "connect_found_pet") {
+      const message = M.foundPetConnectMessage(input.result.status, state.chosen?.nombre);
+      return result(initialState, [reply(message), M.mainMenuReply(M.WELCOME)]);
+    }
+    // Resultado inesperado para el paso actual: reofrecemos la query (preservando intent).
+    return result(searchPetsQueryState(state.intent), [reply(M.SEARCH_PET_ASK_QUERY)]);
   }
 
   // input.kind === 'text'
-  if (state.step === "searching") {
-    // Esperando resultados; ignoramos texto.
+  if (state.step === "searching" || state.step === "requesting") {
+    // Esperando un resultado del adaptador; ignoramos texto.
     return result(state, []);
   }
+  if (state.step === "choosing") {
+    // Rama FINDER: elige la mascota encontrada TOCANDO su numero (o Cancelar).
+    return searchPetChoosingFound(state.foundCandidates ?? [], input.text);
+  }
+  // step === 'query'
   const query = input.text.trim();
   if (query.length === 0) {
-    return result({ flow: "search_pets", step: "query" }, [reply(M.SEARCH_PET_INVALID_QUERY)]);
+    return result(searchPetsQueryState(state.intent), [reply(M.SEARCH_PET_INVALID_QUERY)]);
   }
-  // Emite el efecto; el adaptador buscara y re-inyectara los resultados.
-  // No incluimos contacto: la busqueda usa la vista publica (guardrail #1).
+  // Emite el efecto; el adaptador buscara y re-inyectara los resultados. No incluimos
+  // contacto: la busqueda usa la vista publica (guardrail #1). `intent` se propaga.
   return result(
-    { flow: "search_pets", step: "searching", query },
+    searchPetsSearchingState(query, state.intent),
     [],
     { type: "search_pets", query },
   );
+}
+
+/**
+ * Construye el estado 'search_pets' en 'query' preservando `intent` SOLO si viene
+ * definido (exactOptionalPropertyTypes no permite asignar `intent: undefined`). Ausente
+ * => busqueda publica normal (DEFAULT), como antes del Slice 2.
+ */
+function searchPetsQueryState(intent: "found" | undefined): ConversationState {
+  return intent !== undefined
+    ? { flow: "search_pets", step: "query", intent }
+    : { flow: "search_pets", step: "query" };
+}
+
+/** Igual que `searchPetsQueryState` pero en 'searching' y llevando la query. */
+function searchPetsSearchingState(
+  query: string,
+  intent: "found" | undefined,
+): ConversationState {
+  return intent !== undefined
+    ? { flow: "search_pets", step: "searching", query, intent }
+    : { flow: "search_pets", step: "searching", query };
+}
+
+/**
+ * Rama 'choosing' de la busqueda de mascotas con intent 'found' (Slice 2): elige la
+ * mascota encontrada TOCANDO su numero. Espeja `searchChoosingFound` de personas, pero
+ * el nombre de la mascota es OPCIONAL y, al elegir, emite `connect_found_pet` (conexion
+ * AUTOMATICA con el dueno) en vez de `report_rescatado`. Cancelar => menu; numero
+ * invalido => re-pide sin expulsar.
+ */
+function searchPetChoosingFound(
+  candidates: readonly { readonly id: string; readonly nombre?: string }[],
+  text: string,
+): StepResult {
+  if (isCancel(text)) {
+    return toMenu(M.CANCELLED);
+  }
+  const chosen = pickFoundPet(text, candidates);
+  if (chosen === null) {
+    return result(
+      { flow: "search_pets", step: "choosing", intent: "found", foundCandidates: candidates },
+      [reply(M.FOUND_PET_PICK_INVALID, M.pickPersonButtons(candidates.length))],
+    );
+  }
+  // Emite la conexion; el adaptador anade el canal del finder y el backend pide el
+  // consentimiento del dueno. Sin contacto aqui (guardrail #1): solo el id de la mascota.
+  return result(
+    { flow: "search_pets", step: "requesting", intent: "found", chosen },
+    [],
+    { type: "connect_found_pet", petId: chosen.id },
+  );
+}
+
+/**
+ * Resuelve la mascota elegida por el finder. Acepta un numero 1..N (1-indexado, como se
+ * muestra). Espeja `pickFoundCandidate` de personas pero con el nombre OPCIONAL (una
+ * mascota puede no tener nombre). Devuelve null si el texto no es un numero valido.
+ */
+function pickFoundPet(
+  text: string,
+  candidates: readonly { readonly id: string; readonly nombre?: string }[],
+): { readonly id: string; readonly nombre?: string } | null {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > candidates.length) return null;
+  return candidates[n - 1] ?? null;
 }
 
 // ── Flujo: ver puntos de encuentro (zonas) ───────────────────────────────────
@@ -1274,6 +1402,34 @@ function pickPerson(text: string, persons: readonly OwnedPerson[]): OwnedPerson 
   return persons[n - 1] ?? null;
 }
 
+/**
+ * Muestra las mascotas del DUENO para que elija una (marcar). Espeja `showMyPersons`
+ * pero para el flujo mark_found_pet (Slice 1). Si no hay ninguna ligada a este canal,
+ * lo dice claro y vuelve al menu.
+ */
+function showMyPets(pets: readonly OwnedPet[]): StepResult {
+  if (pets.length === 0) {
+    return result(initialState, [reply(M.MARK_FOUND_PET_NONE), M.mainMenuReply(M.WELCOME)]);
+  }
+  return result(
+    { flow: "mark_found_pet", step: "choosing", pets },
+    [reply(M.myPetsList(pets)), reply(M.MARK_FOUND_PET_PICK, M.pickPersonButtons(pets.length))],
+  );
+}
+
+/**
+ * Resuelve la mascota elegida a partir del texto del usuario y la lista mostrada.
+ * Espeja `pickPerson`: acepta un numero 1..N (1-indexado). Devuelve la mascota, o null
+ * si el texto no es un numero valido dentro del rango.
+ */
+function pickPet(text: string, pets: readonly OwnedPet[]): OwnedPet | null {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > pets.length) return null;
+  return pets[n - 1] ?? null;
+}
+
 // ── Flujo: rescatado (el dueno marca como encontrado con vida) ────────────────
 
 type MarkFoundState = Extract<ConversationState, { flow: "mark_found" }>;
@@ -1379,6 +1535,116 @@ function stepAskingRole(text: string): StepResult {
   return result(
     { flow: "mark_found", step: "asking_role" },
     [reply(M.ASK_ROLE_INVALID, M.roleButtons())],
+  );
+}
+
+// ── Flujo: rescatado de MASCOTA (el dueno marca su mascota como encontrada) ────
+
+type MarkFoundPetState = Extract<ConversationState, { flow: "mark_found_pet" }>;
+
+/**
+ * Espejo de `stepMarkFound` para MASCOTAS (Slice 1): pregunta el rol -> (dueno) lista
+ * -> elige -> confirma -> emite `mark_found_pet` -> espera el resultado. El backend
+ * autoriza por canal (solo el dueno); el "no es el dueno" llega como `ok:false` y se
+ * muestra el fallo generico sin revelar si el registro existe (guardrail #1).
+ */
+function stepMarkFoundPet(state: MarkFoundPetState, input: FlowInput): StepResult {
+  if (input.kind === "effect_result") {
+    // Llego la lista de MIS mascotas: la mostramos para elegir, o avisamos si no hay.
+    if (state.step === "loading" && input.result.type === "list_my_pets") {
+      return showMyPets(input.result.pets);
+    }
+    // Llego el resultado del MARCADO en si.
+    if (state.step === "marking" && input.result.type === "mark_found_pet") {
+      return input.result.ok
+        ? toMenu(M.MARK_FOUND_PET_DONE)
+        : result(initialState, [reply(M.MARK_FOUND_PET_FAILED), M.mainMenuReply(M.WELCOME)]);
+    }
+    // Resultado inesperado para el paso actual: reintentamos listando.
+    return result({ flow: "mark_found_pet", step: "loading" }, [], { type: "list_my_pets" });
+  }
+
+  // input.kind === 'text'
+  switch (state.step) {
+    case "asking_role":
+      // Slice 1 ("pregunta primero"): dueno rejoin-ea 'loading' (emite list_my_pets);
+      // ENCONTRADOR recibe la copy honesta de "todavia no disponible" y termina (NUNCA
+      // enruta a la busqueda de personas); lo demas RE-PIDE (sin default silencioso).
+      return stepAskingRolePet(input.text);
+    case "loading":
+      // Esperando la lista; ignoramos texto (espeja browse_zones).
+      return result(state, []);
+    case "choosing": {
+      const pets = state.pets ?? [];
+      if (isCancel(input.text)) return toMenu(M.CANCELLED);
+      const chosen = pickPet(input.text, pets);
+      if (chosen === null) {
+        return result(
+          { flow: "mark_found_pet", step: "choosing", pets },
+          [reply(M.MARK_FOUND_PET_PICK_INVALID, M.pickPersonButtons(pets.length))],
+        );
+      }
+      // El nombre de una mascota puede faltar: guardamos el que haya (la copy usa un
+      // termino generico cuando no hay nombre).
+      const confirmState: MarkFoundPetState =
+        chosen.nombre != null
+          ? { flow: "mark_found_pet", step: "confirm", petId: chosen.id, nombre: chosen.nombre }
+          : { flow: "mark_found_pet", step: "confirm", petId: chosen.id };
+      return result(confirmState, [reply(M.markFoundPetConfirm(chosen.nombre), M.confirmButtons())]);
+    }
+    case "confirm": {
+      if (isCancel(input.text)) {
+        // Cancelar desde la confirmacion: volvemos al menu sin marcar.
+        return toMenu(M.CANCELLED);
+      }
+      if (!isConfirm(input.text)) {
+        // Cualquier respuesta que no sea confirmar re-pide la confirmacion.
+        return result(state, [reply(M.markFoundPetConfirm(state.nombre ?? null), M.confirmButtons())]);
+      }
+      const petId = state.petId ?? "";
+      // La autorizacion real (que sea el dueno) la hace el adaptador/backend.
+      return result(
+        { flow: "mark_found_pet", step: "marking", petId },
+        [],
+        { type: "mark_found_pet", petId },
+      );
+    }
+    case "marking":
+      // Esperando el effect_result; ignoramos texto.
+      return result(state, []);
+  }
+}
+
+/**
+ * Rama 'asking_role' de `mark_found_pet` (Slice 1). Espeja `stepAskingRole` PERO la
+ * rama ENCONTRADOR es distinta:
+ *  - DUENO ("Yo la registré"): emite list_my_pets y entra al flujo del dueno.
+ *  - ENCONTRADOR ("Yo la encontré"): copy HONESTA de "todavia no disponible" y fin del
+ *    flujo (idle). CRITICO: NUNCA enruta a la busqueda de personas (`flow:"search"`,
+ *    intent 'found') como hace la persona — eso reportaria a una PERSONA por error.
+ *    El reporte real de mascota encontrada llega en el Slice 2.
+ *  - Cualquier otra entrada: RE-PIDE sin avanzar (sin default silencioso).
+ */
+function stepAskingRolePet(text: string): StepResult {
+  if (isCancel(text)) {
+    return toMenu(M.CANCELLED);
+  }
+  const token = normalizeToken(text);
+  if (ROLE_OWNER_PET_TOKENS.has(token)) {
+    return result({ flow: "mark_found_pet", step: "loading" }, [], { type: "list_my_pets" });
+  }
+  if (ROLE_FINDER_PET_TOKENS.has(token)) {
+    // Slice 2: quien ENCONTRO una mascota entra a la busqueda de MASCOTAS con intent
+    // 'found'. CRITICO: entra a `flow:"search_pets"`, NUNCA a `flow:"search"` (personas)
+    // — eso conectaria a una PERSONA por error. Tras elegir, se conecta con el dueno.
+    return result(
+      { flow: "search_pets", step: "query", intent: "found" },
+      [reply(M.SEARCH_PET_FINDER_ASK_QUERY)],
+    );
+  }
+  return result(
+    { flow: "mark_found_pet", step: "asking_role" },
+    [reply(M.ASK_ROLE_PET_INVALID, M.roleButtonsPet())],
   );
 }
 

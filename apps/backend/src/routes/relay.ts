@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { plataformaCanalSchema } from "core";
+import { scanRelayContent } from "core/utils/scanRelayContent";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import type { AppDeps } from "../deps.js";
@@ -182,6 +183,130 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
       );
 
       return reply.code(200).send({ ok: true, status: result.status });
+    },
+  });
+
+  // ── Puente de relay (F4): consulta del relay activo + reenvio de mensajes ────
+  //
+  // Estas rutas COMPLETAN el relay de personas y habilitan la conexion de mascota
+  // encontrada (ambas usan el MISMO puente). El bot ya las llama
+  // (http-backend-client.ts: getActiveRelay -> POST /relay/active;
+  // forwardRelayMessage -> POST /relay/:id/forward). Contrato exacto del cliente:
+  //   - /relay/active   : body { plataforma, chatId } -> { relayId, otherChannelId }
+  //                       (404 = sin relay; el cliente lo interpreta como null).
+  //   - /relay/:id/forward : body { text, channel:{plataforma,chatId} } -> { ok:true }.
+  //
+  // AUTH (Modelo B): AMBAS exigen el secreto compartido x-bot-secret (fail-closed
+  // cuando esta configurado), igual que el resto de rutas Model B (close/reveal/
+  // consent). El backend es publico y {plataforma,chatId} NO es un secreto: sin
+  // este gate, cualquiera podria enumerar relays activos (/active) o inyectar
+  // mensajes en un relay ajeno (/forward). La PERTENENCIA al relay sigue siendo la
+  // segunda barrera del forward (el emisor debe ser una de las dos partes).
+
+  // POST /relay/active — devuelve el relay activo del canal, o 404 si no hay.
+  typed.route({
+    method: "POST",
+    url: "/relay/active",
+    schema: {
+      body: channelBodySchema,
+      response: {
+        200: z.object({ relayId: z.string(), otherChannelId: z.string() }).strict(),
+        401: errorResponseSchema,
+        404: errorResponseSchema,
+      },
+    },
+    handler: async (request, reply) => {
+      // AUTH (Modelo B): fail-closed cuando botSecret está configurado.
+      if (!isBotSecretValid(request.headers[BOT_SECRET_HEADER], deps.botSecret)) {
+        return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
+      }
+
+      const { plataforma, chatId } = request.body;
+
+      // Resolver el channel_id interno del canal que consulta. Sin canal resuelto no
+      // hay relay posible -> 404 (el cliente lo trata como "sin relay" = null).
+      const channelId = await deps.channelLinkRepo.findChannelIdByChannel(plataforma, chatId);
+      if (channelId === null) {
+        return reply.code(404).send(apiError("not_found", "Sin relay activo."));
+      }
+
+      const relay = await deps.relayRepo.getActiveRelay(channelId);
+      if (relay === null) {
+        return reply.code(404).send(apiError("not_found", "Sin relay activo."));
+      }
+
+      return reply
+        .code(200)
+        .send({ relayId: relay.relayId, otherChannelId: relay.otherChannelId });
+    },
+  });
+
+  // POST /relay/:id/forward — reenvia un mensaje a la OTRA parte del relay via la cola.
+  typed.route({
+    method: "POST",
+    url: "/relay/:id/forward",
+    schema: {
+      params: z.object({ id: z.string().uuid() }),
+      body: z
+        .object({
+          text: z.string().min(1),
+          channel: channelBodySchema,
+        })
+        .strict(),
+      response: {
+        200: z.object({ ok: z.literal(true) }).strict(),
+        400: errorResponseSchema,
+        401: errorResponseSchema,
+        404: errorResponseSchema,
+      },
+    },
+    handler: async (request, reply) => {
+      // AUTH (Modelo B): fail-closed cuando botSecret está configurado. Sin este gate
+      // cualquiera podria inyectar mensajes en un relay ajeno (el backend es publico).
+      if (!isBotSecretValid(request.headers[BOT_SECRET_HEADER], deps.botSecret)) {
+        return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
+      }
+
+      const { id: relayId } = request.params;
+      const { text, channel } = request.body;
+
+      // 1) Resolver el channel_id del emisor. Sin canal resuelto -> 404.
+      const callerChannelId = await deps.channelLinkRepo.findChannelIdByChannel(
+        channel.plataforma,
+        channel.chatId,
+      );
+      if (callerChannelId === null) {
+        return reply.code(404).send(apiError("not_found", "Relay no encontrado."));
+      }
+
+      // 2) AUTORIZACION + ESTADO en un paso (igual que /relay/:id/close): getActiveRelay
+      //    devuelve el relay ACTIVO del emisor. Si el emisor no participa, o si una parte
+      //    ya CERRO el relay (retiro del consentimiento), no hay relay activo que coincida
+      //    -> 404. Asi NUNCA se reenvia a una conversacion cerrada ni a un relay ajeno.
+      const relay = await deps.relayRepo.getActiveRelay(callerChannelId);
+      if (relay === null || relay.relayId !== relayId) {
+        return reply.code(404).send(apiError("not_found", "Relay no encontrado o ya cerrado."));
+      }
+
+      // 3) DEFENSA EN PROFUNDIDAD (guardrail #1): re-escanear el contenido. Si detecta
+      //    un telefono, NO reenviamos (el intercambio de contacto es un paso aparte y
+      //    explicito, /compartir_contacto). El emisor ya fue avisado por el intercept
+      //    del bot; aqui simplemente rechazamos por seguridad.
+      const scan = scanRelayContent(text);
+      if (!scan.ok) {
+        return reply.code(400).send(apiError("phone_detected", scan.reason));
+      }
+
+      // 4) Encolar la notificacion a la OTRA parte (nunca al emisor). El poller del
+      //    bot del otro lado la entrega. Sin PII: solo el texto (ya escaneado).
+      await deps.notificationRepo.create({
+        channel_id: relay.otherChannelId,
+        tipo: "info",
+        prioridad: "normal",
+        payload: { mensaje: text },
+      });
+
+      return reply.code(200).send({ ok: true });
     },
   });
 }

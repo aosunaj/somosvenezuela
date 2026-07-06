@@ -775,6 +775,78 @@ describe("reencuentro: el registrante responde por comando global", () => {
   });
 });
 
+describe("owner-accept loop Model B: el dueno responde /aceptar | /rechazar", () => {
+  it("/aceptar con consent Model B pendiente (relay_opened) → conecta y NO cae al Model A", async () => {
+    const backend = new FakeBackend({ consentByChannelOutcome: "relay_opened" });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    // Se resolvio por Model B (accept) con el canal del dueno.
+    expect(backend.consentByChannelCalls).toHaveLength(1);
+    expect(backend.consentByChannelCalls[0]?.action).toBe("accept");
+    expect(backend.consentByChannelCalls[0]?.channel).toEqual({
+      plataforma: "telegram",
+      chatId: String(CHAT),
+    });
+    // NO cae al Model A (revelado de telefono): la sesion Model B ya se manejo.
+    expect(backend.reunionConsentCalls).toHaveLength(0);
+    expect(transport.allText().toLowerCase()).toContain("quedaron conectados");
+  });
+
+  it("/conectar con consent Model B pendiente (waiting) → avisa que falta la otra parte, sin Model A", async () => {
+    const backend = new FakeBackend({ consentByChannelOutcome: "waiting" });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/conectar");
+
+    expect(backend.consentByChannelCalls[0]?.action).toBe("accept");
+    expect(backend.reunionConsentCalls).toHaveLength(0);
+    expect(transport.allText()).toContain("Si la otra parte tambien acepta");
+  });
+
+  it("/rechazar con consent Model B pendiente (declined) → confirma sin compartir, sin Model A", async () => {
+    const backend = new FakeBackend({ consentByChannelOutcome: "declined" });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/rechazar");
+
+    expect(backend.consentByChannelCalls).toHaveLength(1);
+    expect(backend.consentByChannelCalls[0]?.action).toBe("reject");
+    expect(backend.reunionConsentCalls).toHaveLength(0);
+    expect(transport.allText()).toContain("No compartiremos tu contacto");
+  });
+
+  it("/aceptar SIN consent Model B ('none') → cae al flujo Model A (reunionConsent), intacto", async () => {
+    // consentByChannelOutcome por defecto = 'none'.
+    const backend = new FakeBackend({ reunionConsentStatus: "accepted_waiting" });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    // Se intento Model B primero...
+    expect(backend.consentByChannelCalls).toHaveLength(1);
+    // ...y como no habia sesion Model B, cayo al Model A (comportamiento previo).
+    expect(backend.reunionConsentCalls).toHaveLength(1);
+    expect(backend.reunionConsentCalls[0]?.decision).toBe("aceptado");
+    expect(transport.allText()).toContain("Gracias");
+  });
+
+  it("si el Model B lanza, cae al Model A sin crashear (nunca cuelga al usuario)", async () => {
+    const backend = new FakeBackend({
+      failConsentByChannel: true,
+      reunionConsentStatus: "accepted_waiting",
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await expect(send(deps, CHAT, "/aceptar")).resolves.toBeUndefined();
+
+    // Model B lanzo → fallback al Model A.
+    expect(backend.reunionConsentCalls).toHaveLength(1);
+    expect(transport.allText()).toContain("Gracias");
+  });
+});
+
 describe("comandos y updates raros", () => {
   it("normaliza /start y muestra el menu", async () => {
     const backend = new FakeBackend();

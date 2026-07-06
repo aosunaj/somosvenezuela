@@ -8,12 +8,14 @@ import {
   type ConversationState,
   type Effect,
   type OwnedPerson,
+  type OwnedPet,
   type PublicNeed,
   type PublicPerson,
   type PublicPet,
   type PublicZone,
   type StepResult,
   roleButtons,
+  roleButtonsPet,
   HELP,
 } from "../src/index.js";
 
@@ -103,6 +105,25 @@ function synthOwnedPerson(overrides: Partial<OwnedPerson> = {}): OwnedPerson {
 const listMine = (persons: readonly OwnedPerson[]): ConversationInput => ({
   kind: "effect_result",
   result: { type: "list_my_persons", persons },
+});
+
+/** Mascota propia del dueno (vista para marcar por lista, sin contacto). */
+function synthOwnedPet(overrides: Partial<OwnedPet> = {}): OwnedPet {
+  return {
+    id: SYNTH_PET_ID,
+    nombre: "Firulais",
+    tipo: "perro",
+    raza: "Mestizo",
+    zona: "Zona Ficticia",
+    estado: "desaparecida",
+    ...overrides,
+  };
+}
+
+/** Re-inyecta la lista de MIS mascotas (resultado del efecto list_my_pets). */
+const listMinePets = (pets: readonly OwnedPet[]): ConversationInput => ({
+  kind: "effect_result",
+  result: { type: "list_my_pets", pets },
 });
 
 const SYNTH_PET_ID = "44444444-4444-4444-8444-444444444444";
@@ -1634,6 +1655,8 @@ describe("isGlobalCommand (export aditivo para adaptadores)", () => {
       "/borrar",
       "/rescatado",
       "/rescatada",
+      "/mascota_rescatada",
+      "/mascota_encontrada",
       "/zonas",
       "/puntos",
       "/necesidades",
@@ -1646,5 +1669,300 @@ describe("isGlobalCommand (export aditivo para adaptadores)", () => {
     expect(isGlobalCommand("Rocío")).toBe(false);
     expect(isGlobalCommand("/inventado")).toBe(false);
     expect(isGlobalCommand("")).toBe(false);
+  });
+});
+
+// ── Flujo rescatado de MASCOTA (Slice 1: "pregunta primero" — dueno vs. encontrador) ──
+//
+// startFlow("mark_found_pet") NO lista de inmediato: primero pregunta el rol. La rama
+// DUENO espeja mark_found (lista -> elige -> confirma -> emite mark_found_pet). La rama
+// ENCONTRADOR muestra la copy honesta de "todavia no disponible" y termina — CRITICO:
+// NUNCA enruta a la busqueda de personas (a diferencia de la persona, que si lo hace).
+
+/** Arranca "Marcar mascota como encontrada" y elige la rama DUENO ("Yo la registré"). */
+function startMarkFoundPetAsOwner(): StepResult {
+  const started = step(initialState, text(BUTTON.rescatadoMascota));
+  return step(started.state, text("Yo la registré"));
+}
+
+describe("flujo rescatado de mascota — pregunta primero (asking_role)", () => {
+  it("al entrar pregunta el rol, SIN emitir ningun efecto todavia", () => {
+    const started = step(initialState, text(BUTTON.rescatadoMascota));
+    expect(started.state).toEqual({ flow: "mark_found_pet", step: "asking_role" });
+    expect(started.effect).toBeUndefined();
+    expect(joinReplies(started).toLowerCase()).toMatch(/registraste|encontraste/);
+  });
+
+  it("el comando /mascota_rescatada arranca el mismo flujo", () => {
+    const started = step(initialState, cmd("/mascota_rescatada"));
+    expect(started.state).toEqual({ flow: "mark_found_pet", step: "asking_role" });
+    expect(started.effect).toBeUndefined();
+  });
+
+  it("'Yo la registré' entra a la rama DUENO: emite list_my_pets", () => {
+    const started = step(initialState, text(BUTTON.rescatadoMascota));
+    const roleChosen = step(started.state, text("Yo la registré"));
+    expect(roleChosen.state).toEqual({ flow: "mark_found_pet", step: "loading" });
+    expect(roleChosen.effect).toEqual({ type: "list_my_pets" });
+  });
+
+  it.each(["Yo la registré", "la registre", "yo la registre", "registre"])(
+    "acepta la variante natural DUENO '%s' (sin acento, minuscula)",
+    (variant) => {
+      const started = step(initialState, text(BUTTON.rescatadoMascota));
+      const roleChosen = step(started.state, text(variant));
+      expect(roleChosen.state).toEqual({ flow: "mark_found_pet", step: "loading" });
+      expect(roleChosen.effect).toEqual({ type: "list_my_pets" });
+    },
+  );
+
+  it("una respuesta no reconocida RE-PIDE sin avanzar (sin default silencioso)", () => {
+    const started = step(initialState, text(BUTTON.rescatadoMascota));
+    const invalid = step(started.state, text("no se"));
+    expect(invalid.state).toEqual({ flow: "mark_found_pet", step: "asking_role" });
+    expect(invalid.effect).toBeUndefined();
+    expect(joinReplies(invalid).length).toBeGreaterThan(0);
+  });
+
+  it("el teclado de asking_role incluye la fila Cancelar", () => {
+    expect(roleButtonsPet()).toContainEqual([BUTTON.cancelar]);
+  });
+
+  it("'Cancelar' en asking_role sale al menu (no queda atrapado en el loop)", () => {
+    const started = step(initialState, text(BUTTON.rescatadoMascota));
+    const cancelled = step(started.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+});
+
+describe("flujo rescatado de mascota — rama DUENO", () => {
+  it("lista mis mascotas -> elijo -> confirmo -> emite mark_found_pet -> ok", () => {
+    const roleChosen = startMarkFoundPetAsOwner();
+    const listed = step(roleChosen.state, listMinePets([synthOwnedPet()]));
+    expect((listed.state as Extract<ConversationState, { flow: "mark_found_pet" }>).step).toBe(
+      "choosing",
+    );
+
+    const chosen = step(listed.state, text("1"));
+    expect((chosen.state as Extract<ConversationState, { flow: "mark_found_pet" }>).step).toBe(
+      "confirm",
+    );
+    // La confirmacion muestra el NOMBRE elegido, no un codigo.
+    expect(joinReplies(chosen)).toContain("Firulais");
+
+    const confirmed = step(chosen.state, text(BUTTON.confirmar));
+    expect(confirmed.replies).toHaveLength(0);
+    const effect = confirmed.effect as Extract<Effect, { type: "mark_found_pet" }>;
+    expect(effect.type).toBe("mark_found_pet");
+    expect(effect.petId).toBe(SYNTH_PET_ID);
+
+    const done = step(confirmed.state, {
+      kind: "effect_result",
+      result: { type: "mark_found_pet", ok: true },
+    });
+    expect(done.state).toEqual({ flow: "idle" });
+    expect(joinReplies(done).toLowerCase()).toContain("encontrada");
+  });
+
+  it("una mascota sin nombre se confirma con un termino generico (no un codigo)", () => {
+    const roleChosen = startMarkFoundPetAsOwner();
+    const listed = step(roleChosen.state, listMinePets([synthOwnedPet({ nombre: null })]));
+    const chosen = step(listed.state, text("1"));
+    // No revela el id como "nombre": usa la copy generica.
+    expect(joinReplies(chosen)).not.toContain(SYNTH_PET_ID);
+    expect(joinReplies(chosen).toLowerCase()).toContain("mascota");
+  });
+
+  it("ante un fallo (incluido 'no es el dueno') vuelve al menu con mensaje amable", () => {
+    const roleChosen = startMarkFoundPetAsOwner();
+    const listed = step(roleChosen.state, listMinePets([synthOwnedPet()]));
+    const chosen = step(listed.state, text("1"));
+    const confirmed = step(chosen.state, text(BUTTON.confirmar));
+
+    const failed = step(confirmed.state, {
+      kind: "effect_result",
+      result: { type: "mark_found_pet", ok: false },
+    });
+    expect(failed.state).toEqual({ flow: "idle" });
+    const out = joinReplies(failed);
+    expect(out.toLowerCase()).toContain("no pudimos");
+    expect(out).not.toContain("403");
+    expect(out).not.toContain("dueno");
+  });
+
+  it("sin mascotas propias avisa y vuelve al menu (no pide codigos)", () => {
+    const roleChosen = startMarkFoundPetAsOwner();
+    const listed = step(roleChosen.state, listMinePets([]));
+    expect(listed.state).toEqual({ flow: "idle" });
+    expect(joinReplies(listed).toLowerCase()).toContain("no encontramos mascotas");
+  });
+
+  it("cancela en la confirmacion sin emitir mark_found_pet", () => {
+    const roleChosen = startMarkFoundPetAsOwner();
+    const listed = step(roleChosen.state, listMinePets([synthOwnedPet()]));
+    const chosen = step(listed.state, text("1"));
+    const cancelled = step(chosen.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("un numero fuera de rango re-pide sin salir del flujo", () => {
+    const roleChosen = startMarkFoundPetAsOwner();
+    const listed = step(roleChosen.state, listMinePets([synthOwnedPet()]));
+    const invalid = step(listed.state, text("9"));
+    expect((invalid.state as Extract<ConversationState, { flow: "mark_found_pet" }>).step).toBe(
+      "choosing",
+    );
+    expect(invalid.effect).toBeUndefined();
+    expect(joinReplies(invalid).toLowerCase()).toContain("no entendi");
+  });
+});
+
+describe("flujo rescatado de mascota — rama ENCONTRADOR (Slice 2: conectar con el dueno)", () => {
+  type SearchPetsState = Extract<ConversationState, { flow: "search_pets" }>;
+
+  it("'Yo la encontré' entra a la busqueda de MASCOTAS con intent 'found' (NO a personas)", () => {
+    const started = step(initialState, text(BUTTON.rescatadoMascota));
+    const asFinder = step(started.state, text("Yo la encontré"));
+    expect(asFinder.state.flow).toBe("search_pets");
+    expect((asFinder.state as SearchPetsState).intent).toBe("found");
+    expect((asFinder.state as SearchPetsState).step).toBe("query");
+    // Aun no busca: primero pide que mascota encontro.
+    expect(asFinder.effect).toBeUndefined();
+  });
+
+  it("la rama ENCONTRADOR NUNCA enruta a la busqueda de PERSONAS ni reporta a una persona", () => {
+    const started = step(initialState, text(BUTTON.rescatadoMascota));
+    const asFinder = step(started.state, text("Yo la encontré"));
+    // Nunca entra a flow:"search" (personas): eso reportaria/conectaria a una PERSONA.
+    expect(asFinder.state.flow).not.toBe("search");
+    expect(serializeAll(asFinder)).not.toContain("search_persons");
+    expect(serializeAll(asFinder)).not.toContain("report_rescatado");
+    expect(serializeAll(asFinder)).not.toContain("mark_found");
+  });
+
+  it("recorre encontraste -> busca -> elijo -> emite connect_found_pet con el petId elegido", () => {
+    const s0 = step(initialState, text(BUTTON.rescatadoMascota));
+    const s1 = step(s0.state, text(BUTTON.roleFinderPet));
+    // query -> emite el efecto de busqueda de mascotas
+    const s2 = step(s1.state, text("Firulais"));
+    expect((s2.effect as Extract<Effect, { type: "search_pets" }>).type).toBe("search_pets");
+    expect((s2.state as SearchPetsState).step).toBe("searching");
+
+    // resultados -> paso de eleccion (choosing)
+    const s3 = step(s2.state, {
+      kind: "effect_result",
+      result: { type: "search_pets", results: [synthPublicPet({ id: SYNTH_PET_ID, nombre: "Firulais" })] },
+    });
+    expect((s3.state as SearchPetsState).step).toBe("choosing");
+    expect(joinReplies(s3)).toContain("Firulais");
+
+    // elijo "1" -> emite connect_found_pet con el id de la mascota elegida
+    const s4 = step(s3.state, text("1"));
+    const eff = s4.effect as Extract<Effect, { type: "connect_found_pet" }>;
+    expect(eff.type).toBe("connect_found_pet");
+    expect(eff.petId).toBe(SYNTH_PET_ID);
+    expect((s4.state as SearchPetsState).step).toBe("requesting");
+
+    // 'requested' -> mensaje calido y vuelta a idle
+    const s5 = step(s4.state, {
+      kind: "effect_result",
+      result: { type: "connect_found_pet", status: "requested" },
+    });
+    expect(s5.state).toEqual({ flow: "idle" });
+    expect(joinReplies(s5).toLowerCase()).toContain("permiso");
+  });
+
+  it("resultados vacios: mensaje honesto y vuelve a idle SIN emitir connect_found_pet", () => {
+    const walk = run(initialState, [
+      text(BUTTON.rescatadoMascota),
+      text(BUTTON.roleFinderPet),
+      text("ninguna"),
+    ]);
+    const empty = step(walk.state, {
+      kind: "effect_result",
+      result: { type: "search_pets", results: [] },
+    });
+    expect(empty.state).toEqual({ flow: "idle" });
+    expect(empty.effect).toBeUndefined();
+    expect(joinReplies(empty)).toContain("No encontramos");
+  });
+
+  it("Cancelar en la eleccion vuelve al menu SIN emitir connect_found_pet", () => {
+    const walk = run(initialState, [
+      text(BUTTON.rescatadoMascota),
+      text(BUTTON.roleFinderPet),
+      text("Firu"),
+    ]);
+    const withResults = step(walk.state, {
+      kind: "effect_result",
+      result: { type: "search_pets", results: [synthPublicPet({ nombre: "Firu" })] },
+    });
+    const cancelled = step(withResults.state, text(BUTTON.cancelar));
+    expect(cancelled.state).toEqual({ flow: "idle" });
+    expect(cancelled.effect).toBeUndefined();
+  });
+
+  it("un numero fuera de rango re-pide sin expulsar ni emitir efecto", () => {
+    const walk = run(initialState, [
+      text(BUTTON.rescatadoMascota),
+      text(BUTTON.roleFinderPet),
+      text("Firu"),
+    ]);
+    const withResults = step(walk.state, {
+      kind: "effect_result",
+      result: { type: "search_pets", results: [synthPublicPet({ nombre: "Firu" })] },
+    });
+    const bad = step(withResults.state, text("9"));
+    expect(bad.effect).toBeUndefined();
+    expect((bad.state as SearchPetsState).step).toBe("choosing");
+  });
+
+  it("status 'unavailable' y 'failed' muestran su copy y vuelven a idle", () => {
+    for (const status of ["unavailable", "failed"] as const) {
+      const walk = run(initialState, [
+        text(BUTTON.rescatadoMascota),
+        text(BUTTON.roleFinderPet),
+        text("Firu"),
+      ]);
+      const withResults = step(walk.state, {
+        kind: "effect_result",
+        result: { type: "search_pets", results: [synthPublicPet({ nombre: "Firu" })] },
+      });
+      const picked = step(withResults.state, text("1"));
+      const done = step(picked.state, {
+        kind: "effect_result",
+        result: { type: "connect_found_pet", status },
+      });
+      expect(done.state, status).toEqual({ flow: "idle" });
+      expect(done.effect).toBeUndefined();
+    }
+  });
+
+  it.each(["la encontre", "yo la encontre", "encontre"])(
+    "acepta la variante natural ENCONTRADOR '%s' y entra a search_pets found",
+    (variant) => {
+      const started = step(initialState, text(BUTTON.rescatadoMascota));
+      const asFinder = step(started.state, text(variant));
+      expect(asFinder.state.flow).toBe("search_pets");
+      expect((asFinder.state as SearchPetsState).intent).toBe("found");
+    },
+  );
+
+  it("una mascota SIN nombre puede elegirse igual (nombre opcional)", () => {
+    const walk = run(initialState, [
+      text(BUTTON.rescatadoMascota),
+      text(BUTTON.roleFinderPet),
+      text("perro"),
+    ]);
+    const withResults = step(walk.state, {
+      kind: "effect_result",
+      result: { type: "search_pets", results: [synthPublicPet({ id: SYNTH_PET_ID, nombre: null })] },
+    });
+    const picked = step(withResults.state, text("1"));
+    const eff = picked.effect as Extract<Effect, { type: "connect_found_pet" }>;
+    expect(eff.type).toBe("connect_found_pet");
+    expect(eff.petId).toBe(SYNTH_PET_ID);
   });
 });

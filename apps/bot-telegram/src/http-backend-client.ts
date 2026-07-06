@@ -1,18 +1,21 @@
 import {
   ownedPersonSchema,
+  ownedPetSchema,
   publicNeedSchema,
   publicPersonSchema,
   publicPetSchema,
   publicZoneSchema,
 } from "core";
 import { z } from "zod";
-import type { OwnedPerson, PublicNeed, PublicZone } from "core";
+import type { OwnedPerson, OwnedPet, PublicNeed, PublicZone } from "core";
 import { fetchWithTimeout, resolveTimeoutMs } from "./fetch-with-timeout.js";
 import {
   NotOwnerError,
   type ActiveRelayInfo,
   type BackendClient,
   type ChannelIdentity,
+  type ConnectFoundPetStatus,
+  type ConsentByChannelOutcome,
   type PublicPersonResult,
   type PublicPetResult,
   type RescatadoStatus,
@@ -82,6 +85,11 @@ const needsResponseSchema = z.object({
 /** Respuesta de POST /persons/mine-by-channel: los registros del dueno (sin contacto). */
 const myPersonsResponseSchema = z.object({
   persons: z.array(ownedPersonSchema),
+});
+
+/** Respuesta de POST /pets/mine-by-channel: las mascotas del dueno (sin contacto). */
+const myPetsResponseSchema = z.object({
+  pets: z.array(ownedPetSchema),
 });
 
 /** Respuesta de POST /reunion/request: el estado de la solicitud (sin contacto). */
@@ -248,6 +256,34 @@ export class HttpBackendClient implements BackendClient {
     }
   }
 
+  async markPetFoundByChannel(
+    petId: string,
+    channel: ChannelIdentity,
+  ): Promise<void> {
+    const res = await this.#fetch(
+      `${this.#baseUrl}/pets/${encodeURIComponent(petId)}/found-by-channel`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        // El backend autoriza con el vinculo del canal; no enviamos contact_id.
+        body: JSON.stringify({
+          plataforma: channel.plataforma,
+          chatId: channel.chatId,
+        }),
+      },
+    );
+
+    // 200: autorizado y marcado. 403: el canal no es dueno (fallo esperado).
+    if (res.status === 403) {
+      throw new NotOwnerError();
+    }
+    if (!res.ok) {
+      throw new Error(
+        `POST /pets/:id/found-by-channel fallo con estado ${res.status}`,
+      );
+    }
+  }
+
   async listMyPersons(channel: ChannelIdentity): Promise<readonly OwnedPerson[]> {
     const res = await this.#fetch(`${this.#baseUrl}/persons/mine-by-channel`, {
       method: "POST",
@@ -264,6 +300,24 @@ export class HttpBackendClient implements BackendClient {
     const json: unknown = await res.json();
     // Validamos como vista del dueno: confirma que NO viene contact_id.
     return myPersonsResponseSchema.parse(json).persons;
+  }
+
+  async listMyPets(channel: ChannelIdentity): Promise<readonly OwnedPet[]> {
+    const res = await this.#fetch(`${this.#baseUrl}/pets/mine-by-channel`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      // El backend autoriza por la propiedad del canal; no enviamos contact_id.
+      body: JSON.stringify({
+        plataforma: channel.plataforma,
+        chatId: channel.chatId,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`POST /pets/mine-by-channel fallo con estado ${res.status}`);
+    }
+    const json: unknown = await res.json();
+    // Validamos como vista del dueno: confirma que NO viene contact_id.
+    return myPetsResponseSchema.parse(json).pets;
   }
 
   async requestReunion(
@@ -307,6 +361,50 @@ export class HttpBackendClient implements BackendClient {
     }
     const json: unknown = await res.json();
     return reunionConsentResponseSchema.parse(json).status;
+  }
+
+  /** Schema for POST /consent/respond-by-channel response. */
+  static readonly #consentByChannelResponseSchema = z.object({
+    outcome: z.enum(["relay_opened", "waiting", "declined", "none"]),
+  });
+
+  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+    return this.#respondConsentByChannel(channel, "accept");
+  }
+
+  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+    return this.#respondConsentByChannel(channel, "reject");
+  }
+
+  /**
+   * POST /consent/respond-by-channel (Model B owner-accept loop). El backend
+   * correlaciona la consent_session pendiente por la propiedad del canal y ejecuta
+   * el doble opt-in. Ante cualquier fallo (red/parse/no ok) devuelve 'none' — el
+   * default SEGURO: el adaptador cae al flujo Model A previo, sin doble-manejo.
+   */
+  async #respondConsentByChannel(
+    channel: ChannelIdentity,
+    action: "accept" | "reject",
+  ): Promise<ConsentByChannelOutcome> {
+    try {
+      const res = await this.#fetch(`${this.#baseUrl}/consent/respond-by-channel`, {
+        method: "POST",
+        // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+        headers: this.#modelBHeaders(),
+        body: JSON.stringify({
+          channel: { plataforma: channel.plataforma, chatId: channel.chatId },
+          action,
+        }),
+      });
+      if (!res.ok) return "none";
+      const json: unknown = await res.json();
+      const parsed = HttpBackendClient.#consentByChannelResponseSchema.safeParse(json);
+      if (!parsed.success) return "none";
+      return parsed.data.outcome;
+    } catch {
+      // Red/parse: caer al Model A (comportamiento previo). Nunca colgamos al usuario.
+      return "none";
+    }
   }
 
   async searchPersons(
@@ -424,7 +522,8 @@ export class HttpBackendClient implements BackendClient {
     try {
       const res = await this.#fetch(`${this.#baseUrl}/relay/active`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+        headers: this.#modelBHeaders(),
         body: JSON.stringify({
           plataforma: channel.plataforma,
           chatId: channel.chatId,
@@ -448,7 +547,8 @@ export class HttpBackendClient implements BackendClient {
       `${this.#baseUrl}/relay/${encodeURIComponent(relayId)}/forward`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+        headers: this.#modelBHeaders(),
         body: JSON.stringify({
           text,
           channel: { plataforma: channel.plataforma, chatId: channel.chatId },
@@ -556,6 +656,43 @@ export class HttpBackendClient implements BackendClient {
         return "failed";
       }
       return parsed.data.outcome;
+    } catch {
+      return "failed";
+    }
+  }
+
+  /** Schema for POST /pets/:id/found-connect response. */
+  static readonly #connectFoundPetResponseSchema = z.object({
+    status: z.enum(["requested", "unavailable", "failed"]),
+  });
+
+  async connectFoundPet(
+    petId: string,
+    channel: ChannelIdentity,
+  ): Promise<ConnectFoundPetStatus> {
+    try {
+      const res = await this.#fetch(
+        `${this.#baseUrl}/pets/${encodeURIComponent(petId)}/found-connect`,
+        {
+          method: "POST",
+          // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+          headers: this.#modelBHeaders(),
+          // Solo enviamos el id publico de la mascota (en la URL) y el canal del finder.
+          // NUNCA contact_id: el backend resuelve el vinculo por canal (guardrail #1).
+          body: JSON.stringify({
+            channel: { plataforma: channel.plataforma, chatId: channel.chatId },
+          }),
+        },
+      );
+      if (!res.ok) {
+        return "failed";
+      }
+      const json: unknown = await res.json();
+      const parsed = HttpBackendClient.#connectFoundPetResponseSchema.safeParse(json);
+      if (!parsed.success) {
+        return "failed";
+      }
+      return parsed.data.status;
     } catch {
       return "failed";
     }

@@ -23,6 +23,7 @@ const REGISTRANT_CHAN = "c0000002-0000-4000-8000-000000000002";
 
 type FakeConsentRepo = {
   acceptConsent: ReturnType<typeof vi.fn>;
+  declineConsent: ReturnType<typeof vi.fn>;
   getActiveRelay?: ReturnType<typeof vi.fn>;
 };
 
@@ -55,6 +56,7 @@ function makeDeps(
 } {
   const consentRepo: FakeConsentRepo = {
     acceptConsent: vi.fn().mockResolvedValue(rpcResult),
+    declineConsent: vi.fn().mockResolvedValue(undefined),
   };
   const notificationRepo: FakeNotifRepo = {
     create: vi.fn().mockResolvedValue({ id: "notif-x" }),
@@ -206,5 +208,15 @@ describe("respondConsent — decline path", () => {
       return channelId === SEARCHER_CHAN;
     });
     expect(declineMsg).toBeDefined();
+  });
+
+  // Durabilidad del "no" (consentimiento): un decline debe dejar la sesion en un estado
+  // TERMINAL en la fila (no solo un audit). Si no, findPendingByRegistrantChannel la
+  // sigue viendo 'pending' y un /aceptar posterior reconecta con el finder rechazado.
+  it("action=decline: termina la sesion de forma DURABLE (declineConsent) — el 'no' queda firme", async () => {
+    const deps = makeDeps("accepted_one");
+    await respondConsent(deps, makeInput({ action: "decline", party: "registrant" }));
+
+    expect(deps.consentRepo.declineConsent).toHaveBeenCalledWith(CONSENT_ID);
   });
 });

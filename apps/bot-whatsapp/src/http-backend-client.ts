@@ -1,12 +1,13 @@
 import {
   ownedPersonSchema,
+  ownedPetSchema,
   publicNeedSchema,
   publicPersonSchema,
   publicPetSchema,
   publicZoneSchema,
 } from "core";
 import { z } from "zod";
-import type { OwnedPerson, PublicNeed, PublicZone } from "core";
+import type { OwnedPerson, OwnedPet, PublicNeed, PublicZone } from "core";
 import {
   NotOwnerError,
   type BackendClient,
@@ -71,6 +72,11 @@ const needsResponseSchema = z.object({
 /** Respuesta de POST /persons/mine-by-channel: los registros del dueno (sin contacto). */
 const myPersonsResponseSchema = z.object({
   persons: z.array(ownedPersonSchema),
+});
+
+/** Respuesta de POST /pets/mine-by-channel: las mascotas del dueno (sin contacto). */
+const myPetsResponseSchema = z.object({
+  pets: z.array(ownedPetSchema),
 });
 
 /** Respuesta de POST /reunion/request: el estado de la solicitud (sin contacto). */
@@ -206,6 +212,34 @@ export class HttpBackendClient implements BackendClient {
     }
   }
 
+  async markPetFoundByChannel(
+    petId: string,
+    channel: ChannelIdentity,
+  ): Promise<void> {
+    const res = await fetch(
+      `${this.#baseUrl}/pets/${encodeURIComponent(petId)}/found-by-channel`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        // El backend autoriza con el vinculo del canal; no enviamos contact_id.
+        body: JSON.stringify({
+          plataforma: channel.plataforma,
+          chatId: channel.chatId,
+        }),
+      },
+    );
+
+    // 200: autorizado y marcado. 403: el canal no es dueno (fallo esperado).
+    if (res.status === 403) {
+      throw new NotOwnerError();
+    }
+    if (!res.ok) {
+      throw new Error(
+        `POST /pets/:id/found-by-channel fallo con estado ${res.status}`,
+      );
+    }
+  }
+
   async listMyPersons(channel: ChannelIdentity): Promise<readonly OwnedPerson[]> {
     const res = await fetch(`${this.#baseUrl}/persons/mine-by-channel`, {
       method: "POST",
@@ -222,6 +256,24 @@ export class HttpBackendClient implements BackendClient {
     const json: unknown = await res.json();
     // Validamos como vista del dueno: confirma que NO viene contact_id.
     return myPersonsResponseSchema.parse(json).persons;
+  }
+
+  async listMyPets(channel: ChannelIdentity): Promise<readonly OwnedPet[]> {
+    const res = await fetch(`${this.#baseUrl}/pets/mine-by-channel`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      // El backend autoriza por la propiedad del canal; no enviamos contact_id.
+      body: JSON.stringify({
+        plataforma: channel.plataforma,
+        chatId: channel.chatId,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`POST /pets/mine-by-channel fallo con estado ${res.status}`);
+    }
+    const json: unknown = await res.json();
+    // Validamos como vista del dueno: confirma que NO viene contact_id.
+    return myPetsResponseSchema.parse(json).pets;
   }
 
   async requestReunion(

@@ -1,6 +1,7 @@
 import type {
   ConversationState,
   OwnedPerson,
+  OwnedPet,
   PublicNeed,
   PublicPerson,
   PublicPet,
@@ -78,6 +79,17 @@ export type ReunionRequestStatus = "requested" | "minor" | "failed";
 
 /** Decision del REGISTRANTE ante la solicitud de reencuentro (/conectar | /rechazar). */
 export type ReunionDecision = "aceptado" | "rechazado";
+
+/**
+ * Resultado del owner-accept loop Model B (POST /consent/respond-by-channel), que
+ * el REGISTRANTE dispara con /aceptar o /rechazar. Sin PII:
+ *   - 'relay_opened' : ambos aceptaron; quedaron conectados (relay abierto).
+ *   - 'waiting'      : el dueño aceptó pero falta la otra parte.
+ *   - 'declined'     : el dueño rechazó; nada se comparte.
+ *   - 'none'         : no había una consent_session Model B pendiente para este
+ *                      canal → el adaptador cae al flujo Model A (sin cambios).
+ */
+export type ConsentByChannelOutcome = "relay_opened" | "waiting" | "declined" | "none";
 
 /**
  * Estado que el backend devuelve al REGISTRANTE tras su respuesta. Sin contacto:
@@ -180,12 +192,24 @@ export interface BackendClient {
   deleteByChannel(personId: string, channel: ChannelIdentity): Promise<void>;
   markFoundByChannel(personId: string, channel: ChannelIdentity): Promise<void>;
   /**
+   * Marca una MASCOTA como encontrada con vida solo si el canal que lo pide es su dueno
+   * (POST /pets/:id/found-by-channel). Espeja `markFoundByChannel`; el backend autoriza
+   * por canal y reutiliza `NotOwnerError` (403). Slice 1 de mascotas.
+   */
+  markPetFoundByChannel(petId: string, channel: ChannelIdentity): Promise<void>;
+  /**
    * Lista los registros que el DUENO creo desde su canal, para que elija cual
    * marcar/borrar SIN pegar codigos (POST /persons/mine-by-channel). Devuelve la
    * vista del dueno (`OwnedPerson`): SIN contacto (guardrail #1). Canal desconocido o
    * sin registros => lista vacia.
    */
   listMyPersons(channel: ChannelIdentity): Promise<readonly OwnedPerson[]>;
+  /**
+   * Lista las MASCOTAS que el DUENO creo desde su canal (POST /pets/mine-by-channel).
+   * Espeja `listMyPersons`: devuelve la vista del dueno (`OwnedPet`), SIN contacto
+   * (guardrail #1). Canal desconocido o sin mascotas => lista vacia.
+   */
+  listMyPets(channel: ChannelIdentity): Promise<readonly OwnedPet[]>;
   /**
    * Busca personas en el backend (POST /searches).
    * `es_menor` se incluye cuando la maquina recibio una respuesta explicita del
@@ -221,6 +245,20 @@ export interface BackendClient {
     decision: ReunionDecision,
     channel: ChannelIdentity,
   ): Promise<ReunionConsentStatus>;
+  /**
+   * OWNER-ACCEPT LOOP (Model B): el REGISTRANTE acepta una consent_session pendiente
+   * por su canal (POST /consent/respond-by-channel, action 'accept'). El backend la
+   * correlaciona por la propiedad del canal y ejecuta el doble opt-in. Devuelve el
+   * outcome para el mensaje al usuario. 'none' = no había sesión Model B → el
+   * adaptador cae al flujo Model A. NUNCA transporta contacto (guardrail #1).
+   */
+  acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome>;
+  /**
+   * OWNER-ACCEPT LOOP (Model B): el REGISTRANTE rechaza la consent_session pendiente
+   * (POST /consent/respond-by-channel, action 'reject'). 'none' = no había sesión
+   * Model B → el adaptador cae al flujo Model A. Sin contacto (guardrail #1).
+   */
+  rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome>;
   listZones(): Promise<readonly PublicZone[]>;
   listNeeds(): Promise<readonly PublicNeed[]>;
   // ── Relay methods (F4, design v3) ─────────────────────────────────────────
@@ -257,6 +295,15 @@ export interface BackendClient {
    * PRIVACIDAD: solo se pasa el id publico de la persona; sin PII de contacto.
    */
   reportRescatado(personId: string, channel: ChannelIdentity): Promise<RescatadoStatus>;
+  /**
+   * Conexion de MASCOTA encontrada (Slice 2): el FINDER (por su canal) informa que
+   * encontro una mascota registrada y el backend la conecta con el DUENO de forma
+   * AUTOMATICA (consentimiento bilateral + relay). NO se comparte contacto aqui: el
+   * backend abre la sesion, pre-acepta al finder y notifica al dueno con un codigo.
+   *
+   * PRIVACIDAD: solo se pasa el id publico de la mascota; sin PII de contacto.
+   */
+  connectFoundPet(petId: string, channel: ChannelIdentity): Promise<ConnectFoundPetStatus>;
 }
 
 /**
@@ -269,6 +316,16 @@ export type RescatadoStatus =
   | "consent_pending"
   | "operator_queue"
   | "failed";
+
+/**
+ * Estado que el backend devuelve al FINDER tras iniciar la conexion de una mascota
+ * encontrada (POST /pets/:id/found-connect). Espeja `connect_found_pet` de la maquina.
+ * Sin contacto (guardrail #1):
+ *   - 'requested'   : se abrio la conexion y se aviso al dueno; se espera su respuesta.
+ *   - 'unavailable' : no se pudo contactar al dueno (sin dueno, sin canal, o auto-conexion).
+ *   - 'failed'      : no se pudo iniciar (fallo transitorio). Mensaje generico.
+ */
+export type ConnectFoundPetStatus = "requested" | "unavailable" | "failed";
 
 // ── Almacen de sesiones ──────────────────────────────────────────────────────
 

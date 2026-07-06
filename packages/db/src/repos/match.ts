@@ -43,7 +43,10 @@ const consentimientoEstadoSchema = z.enum([
  * `score` en [0,1]; `metodo` espeja el CHECK del esquema.
  */
 export const matchCreateSchema = z.object({
-  search_id: z.uuid(),
+  // NULLABLE: la conexion de mascota encontrada crea el match con pet_id y SIN
+  // busqueda formal (search_id: null), en vez de persistir una fila `searches`
+  // ficticia. El resto de flujos (matching de personas) sigue pasando un uuid.
+  search_id: z.uuid().nullable(),
   person_id: z.uuid().nullable().optional(),
   pet_id: z.uuid().nullable().optional(),
   score: z.number().min(0).max(1),
@@ -440,6 +443,11 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         .from("matches")
         .select("*")
         .eq("estado_revision", "propuesto")
+        // FIX 3: la cola de revision humana es SOLO de PERSONAS. Los matches de mascota
+        // encontrada nacen con person_id null (pet_id set, sin busqueda formal) y su
+        // unica puerta es el consentimiento bilateral, NO un operador. Sin este filtro
+        // se acumulaban aqui sin poder cerrarse. person_id IS NOT NULL los excluye.
+        .not("person_id", "is", null)
         // Mayor score primero (mas probable); a igualdad, los mas antiguos antes.
         .order("score", { ascending: false })
         .order("created_at", { ascending: true })

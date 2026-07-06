@@ -132,6 +132,24 @@ export type Pet = z.infer<typeof petSchema>;
 export const publicPetSchema = petSchema.omit({ contact_id: true });
 export type PublicPet = z.infer<typeof publicPetSchema>;
 
+/**
+ * Vista del DUENO sobre UNA de SUS mascotas, para listarlas y que elija cual
+ * marcar/borrar TOCANDO un numero, sin pegar codigos. Espeja `ownedPersonSchema`:
+ * solo lo necesario para reconocerla (nombre, tipo, raza, zona) mas el estado, y el
+ * `id` (interno, NO es PII de contacto). NUNCA incluye `contact_id` (guardrail #1).
+ * Todos los campos de la mascota son opcionales (espeja `petSchema`): una mascota
+ * puede no tener nombre/raza conocidos.
+ */
+export const ownedPetSchema = z.object({
+  id: idSchema,
+  nombre: textoOpcional,
+  tipo: textoOpcional,
+  raza: textoOpcional,
+  zona: textoOpcional,
+  estado: estadoPersonaSchema,
+});
+export type OwnedPet = z.infer<typeof ownedPetSchema>;
+
 // ── Search ──────────────────────────────────────────────────────────────────
 
 /** Objetivo de una busqueda. */

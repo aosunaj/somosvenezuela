@@ -59,6 +59,14 @@ export interface ConsentParties {
   readonly registrantChannelId: string;
 }
 
+/**
+ * Referencia mínima a una consent_session pendiente, devuelta por las búsquedas
+ * by-channel del owner-accept loop (Model B). Solo el id de la sesión; jamás PII.
+ */
+export interface PendingConsentRef {
+  readonly consentId: string;
+}
+
 // ── Interfaz del repositorio ────────────────────────────────────────────────
 
 /** Input para crear una consent_session. */
@@ -149,12 +157,55 @@ export interface ConsentRepo {
   markConsentExpired(consentId: string): Promise<void>;
 
   /**
+   * Sets state='declined' (TERMINAL) for the given consent_session id — el "no" de
+   * una parte queda firme y durable. Sin esto la fila seguiría 'pending' y
+   * findPendingByRegistrantChannel la volvería a ofrecer a un /aceptar posterior,
+   * reconectando con la parte que fue rechazada.
+   */
+  declineConsent(consentId: string): Promise<void>;
+
+  /**
    * Devuelve los channel_id (searcher/registrant) de la consent_session dada, o null
    * si no existe. La ruta /consent/:id/respond lo usa para derivar SERVER-SIDE qué
    * parte es el canal que responde, sin confiar en lo que declare el cliente (B5).
    * SELECT searcher_channel_id, registrant_channel_id FROM consent_sessions WHERE id=.
    */
   getConsentParties(consentId: string): Promise<ConsentParties | null>;
+
+  /**
+   * Busca la consent_session PENDIENTE más reciente donde el canal dado es el
+   * REGISTRANTE y aún no aceptó. La usa el owner-accept loop (Model B): cuando el
+   * dueño responde /aceptar por comando global, el backend correlaciona su canal
+   * con la sesión pendiente sin que el cliente declare el consent_id.
+   *
+   * SELECT id FROM consent_sessions
+   *   WHERE registrant_channel_id = channelId
+   *     AND state = 'pending' AND registrant_accepted = false
+   *   ORDER BY created_at DESC LIMIT 1.
+   *
+   * Devuelve null si no hay ninguna (el llamador cae al flujo Model A). Solo el id;
+   * nunca PII.
+   */
+  findPendingByRegistrantChannel(channelId: string): Promise<PendingConsentRef | null>;
+
+  /**
+   * Busca la consent_session PENDIENTE más reciente entre un par de canales
+   * (searcher = quien inicia, registrant = a quien se notifica). Anti-spam de
+   * connectFoundPet: si ya hay una conexión de mascota pendiente entre el mismo
+   * finder y el mismo dueño, NO se abre otra ni se vuelve a notificar.
+   *
+   * SELECT id FROM consent_sessions
+   *   WHERE searcher_channel_id = searcherChannelId
+   *     AND registrant_channel_id = registrantChannelId
+   *     AND state = 'pending'
+   *   ORDER BY created_at DESC LIMIT 1.
+   *
+   * Devuelve null si no hay ninguna. Solo el id; nunca PII.
+   */
+  findPendingBetween(
+    searcherChannelId: string,
+    registrantChannelId: string,
+  ): Promise<PendingConsentRef | null>;
 }
 
 // ── Implementación ──────────────────────────────────────────────────────────
@@ -297,6 +348,21 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
       }
     },
 
+    async declineConsent(consentId: string): Promise<void> {
+      // UPDATE consent_sessions SET state='declined' WHERE id=consentId
+      const { error } = await (client
+        .from("consent_sessions")
+        .update({ state: CONSENT_SESSION_STATES.DECLINED })
+        .eq("id", consentId) as unknown as Promise<{
+        data: null;
+        error: { message: string; code?: string } | null;
+      }>);
+
+      if (error) {
+        throw new DbError(`declineConsent falló: ${error.message}`, error.code);
+      }
+    },
+
     async getConsentParties(consentId: string): Promise<ConsentParties | null> {
       // SELECT searcher_channel_id, registrant_channel_id
       // FROM consent_sessions WHERE id = consentId
@@ -321,6 +387,65 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
         searcherChannelId: data.searcher_channel_id,
         registrantChannelId: data.registrant_channel_id,
       };
+    },
+
+    async findPendingByRegistrantChannel(
+      channelId: string,
+    ): Promise<PendingConsentRef | null> {
+      // SELECT id FROM consent_sessions
+      // WHERE registrant_channel_id = channelId
+      //   AND state = 'pending' AND registrant_accepted = false
+      // ORDER BY created_at DESC LIMIT 1
+      //
+      // 'pending' es el ÚNICO estado no terminal (judgment-r3 item 8). El filtro
+      // registrant_accepted=false evita re-procesar un "sí" ya emitido por el dueño.
+      const { data, error } = await client
+        .from("consent_sessions")
+        .select("id")
+        .eq("registrant_channel_id", channelId)
+        .eq("state", CONSENT_SESSION_STATES.PENDING)
+        .eq("registrant_accepted", false)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`findPendingByRegistrantChannel falló: ${error.message}`, error.code);
+      }
+      if (!data) return null;
+
+      return { consentId: data.id };
+    },
+
+    async findPendingBetween(
+      searcherChannelId: string,
+      registrantChannelId: string,
+    ): Promise<PendingConsentRef | null> {
+      // SELECT id FROM consent_sessions
+      // WHERE searcher_channel_id = searcherChannelId
+      //   AND registrant_channel_id = registrantChannelId
+      //   AND state = 'pending'
+      // ORDER BY created_at DESC LIMIT 1
+      //
+      // Anti-spam: si el finder ya tiene una conexión pendiente con el mismo dueño,
+      // el llamador (connectFoundPet) NO abre otra ni re-notifica. 'pending' es el
+      // único estado no terminal (judgment-r3 item 8).
+      const { data, error } = await client
+        .from("consent_sessions")
+        .select("id")
+        .eq("searcher_channel_id", searcherChannelId)
+        .eq("registrant_channel_id", registrantChannelId)
+        .eq("state", CONSENT_SESSION_STATES.PENDING)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`findPendingBetween falló: ${error.message}`, error.code);
+      }
+      if (!data) return null;
+
+      return { consentId: data.id };
     },
   };
 }
