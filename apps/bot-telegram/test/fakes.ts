@@ -1,4 +1,4 @@
-import type { OwnedPerson, PublicNeed, PublicZone } from "core";
+import type { OwnedPerson, OwnedPet, PublicNeed, PublicZone } from "core";
 import type { InlineButton } from "core/menu";
 import {
   NotOwnerError,
@@ -135,7 +135,16 @@ export interface MarkFoundCall {
   readonly channel: ChannelIdentity;
 }
 
+export interface MarkPetFoundCall {
+  readonly petId: string;
+  readonly channel: ChannelIdentity;
+}
+
 export interface ListMyPersonsCall {
+  readonly channel: ChannelIdentity;
+}
+
+export interface ListMyPetsCall {
   readonly channel: ChannelIdentity;
 }
 
@@ -190,10 +199,18 @@ interface FakeBackendOptions {
   readonly markFoundNotOwner?: boolean;
   /** Si true, `markFoundByChannel` lanza un error generico (fallo transitorio). */
   readonly failMarkFound?: boolean;
+  /** Si true, `markPetFoundByChannel` lanza NotOwnerError (403: no es el dueno). */
+  readonly markPetFoundNotOwner?: boolean;
+  /** Si true, `markPetFoundByChannel` lanza un error generico (fallo transitorio). */
+  readonly failMarkPetFound?: boolean;
   /** Registros propios que devuelve `listMyPersons` (vista del dueno, sin contacto). */
   readonly myPersonsResults?: readonly OwnedPerson[];
   /** Si true, `listMyPersons` lanza un error generico (fallo transitorio). */
   readonly failListMyPersons?: boolean;
+  /** Mascotas propias que devuelve `listMyPets` (vista del dueno, sin contacto). */
+  readonly myPetsResults?: readonly OwnedPet[];
+  /** Si true, `listMyPets` lanza un error generico (fallo transitorio). */
+  readonly failListMyPets?: boolean;
   /** Estado que devuelve `requestReunion` (por defecto 'requested'). */
   readonly reunionRequestStatus?: ReunionRequestStatus;
   /** Estado que devuelve `reunionConsent` (por defecto 'accepted_waiting'). */
@@ -226,7 +243,9 @@ export class FakeBackend implements BackendClient {
   readonly registerPetCalls: RegisterPetCall[] = [];
   readonly deleteCalls: DeleteCall[] = [];
   readonly markFoundCalls: MarkFoundCall[] = [];
+  readonly markPetFoundCalls: MarkPetFoundCall[] = [];
   readonly listMyPersonsCalls: ListMyPersonsCall[] = [];
+  readonly listMyPetsCalls: ListMyPetsCall[] = [];
   readonly searchCalls: SearchCall[] = [];
   readonly petSearchCalls: SearchCall[] = [];
   readonly requestReunionCalls: RequestReunionCall[] = [];
@@ -295,12 +314,30 @@ export class FakeBackend implements BackendClient {
     }
   }
 
+  async markPetFoundByChannel(petId: string, channel: ChannelIdentity): Promise<void> {
+    this.markPetFoundCalls.push({ petId, channel });
+    if (this.#opts.markPetFoundNotOwner === true) {
+      throw new NotOwnerError();
+    }
+    if (this.#opts.failMarkPetFound === true) {
+      throw new Error("backend caido (sintetico)");
+    }
+  }
+
   async listMyPersons(channel: ChannelIdentity): Promise<readonly OwnedPerson[]> {
     this.listMyPersonsCalls.push({ channel });
     if (this.#opts.failListMyPersons === true) {
       throw new Error("backend caido (sintetico)");
     }
     return this.#opts.myPersonsResults ?? [];
+  }
+
+  async listMyPets(channel: ChannelIdentity): Promise<readonly OwnedPet[]> {
+    this.listMyPetsCalls.push({ channel });
+    if (this.#opts.failListMyPets === true) {
+      throw new Error("backend caido (sintetico)");
+    }
+    return this.#opts.myPetsResults ?? [];
   }
 
   async searchPersons(
@@ -481,6 +518,19 @@ export function ownedPersonFixture(overrides: Partial<OwnedPerson> = {}): OwnedP
     id: SYNTH_PERSON_ID,
     nombre: "Persona Sintetica",
     apellidos: null,
+    zona: "Zona Norte",
+    estado: "desaparecida",
+    ...overrides,
+  };
+}
+
+/** Mascota propia sintetica (vista del dueno, sin contacto) para marcar. */
+export function ownedPetFixture(overrides: Partial<OwnedPet> = {}): OwnedPet {
+  return {
+    id: SYNTH_PERSON_ID,
+    nombre: "Mascota Sintetica",
+    tipo: "perro",
+    raza: null,
     zona: "Zona Norte",
     estado: "desaparecida",
     ...overrides,
