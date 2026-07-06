@@ -1,0 +1,143 @@
+import { describe, expect, it, vi } from "vitest";
+import { connectFoundPet, type ConnectFoundPetDeps } from "../src/services/pet-reunion.js";
+
+// Tests del servicio connectFoundPet (Slice 2 de mascotas): conexion AUTOMATICA sin
+// telefono entre quien ENCONTRO una mascota (finder) y su DUENO (registrante). Espeja
+// el Model B de personas (consent_sessions + relay), SIN cola de operador, SIN gate de
+// menor (las mascotas no tienen edad/minors) y SIN revelar contacto (solo un codigo de
+// consulta viaja al dueno). Datos SINTETICOS (guardrail #1).
+
+const PET_ID = "b0000000-0000-4000-8000-000000000001";
+const FINDER_CHANNEL_ID = "e0000000-0000-4000-8000-00000000000f";
+const FINDER_CONTACT_ID = "c0000000-0000-4000-8000-00000000000f";
+const OWNER_CONTACT_ID = "c0000000-0000-4000-8000-000000000001";
+const OWNER_CHANNEL_ID = "e0000000-0000-4000-8000-000000000001";
+const MATCH_ID = "a0000000-0000-4000-8000-000000000001";
+const CONSENT_ID = "d0000000-0000-4000-8000-000000000001";
+
+const FINDER_CHANNEL = { plataforma: "telegram", chatId: "tg-finder" } as const;
+
+/** Deps con spies; overrides para forzar cada rama del contrato. */
+function makeDeps(overrides: {
+  ownerContactId?: string | null;
+  ownerChannelId?: string | null;
+  finderContactId?: string;
+  throwOn?: "match" | "consent" | "accept" | "notify";
+} = {}): ConnectFoundPetDeps {
+  const ownerContactId =
+    overrides.ownerContactId === undefined ? OWNER_CONTACT_ID : overrides.ownerContactId;
+  const ownerChannelId =
+    overrides.ownerChannelId === undefined ? OWNER_CHANNEL_ID : overrides.ownerChannelId;
+  const finderContactId = overrides.finderContactId ?? FINDER_CONTACT_ID;
+
+  return {
+    channelLinkRepo: {
+      ensureChannel: vi
+        .fn()
+        .mockResolvedValue({ contactId: finderContactId, channelId: FINDER_CHANNEL_ID }),
+      findChannelIdByContact: vi.fn().mockResolvedValue(ownerChannelId),
+    },
+    secureDeleteRepo: {
+      getPetContactId: vi.fn().mockResolvedValue(ownerContactId),
+    },
+    matchRepo: {
+      create: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "match") throw new Error("db caido (sintetico)");
+        return { id: MATCH_ID };
+      }),
+    },
+    consentRepo: {
+      openConsentSession: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "consent") throw new Error("db caido (sintetico)");
+        return CONSENT_ID;
+      }),
+      acceptConsent: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "accept") throw new Error("db caido (sintetico)");
+        return "accepted_one";
+      }),
+    },
+    notificationRepo: {
+      create: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "notify") throw new Error("db caido (sintetico)");
+        return { id: "n-1" };
+      }),
+    },
+  } as unknown as ConnectFoundPetDeps;
+}
+
+describe("connectFoundPet — camino feliz (requested)", () => {
+  it("crea el match (pet_id, search_id null), abre consent, pre-acepta al finder y notifica al dueno", async () => {
+    const deps = makeDeps();
+
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    expect(result.status).toBe("requested");
+
+    // Match con pet_id y search_id null (NO se persiste una busqueda ficticia).
+    expect(deps.matchRepo.create).toHaveBeenCalledWith({
+      pet_id: PET_ID,
+      search_id: null,
+      score: 1,
+      metodo: "exacto",
+    });
+
+    // Consent abierto con el finder como searcher y el dueno como registrante.
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalledWith({
+      matchId: MATCH_ID,
+      searcherChannelId: FINDER_CHANNEL_ID,
+      registrantChannelId: OWNER_CHANNEL_ID,
+    });
+
+    // PRE-ACEPTA al finder: solo el DUENO debera /aceptar.
+    expect(deps.consentRepo.acceptConsent).toHaveBeenCalledWith(CONSENT_ID, "searcher");
+
+    // Notifica SOLO al dueno, alta prioridad, con el codigo de consulta y SIN PII.
+    expect(deps.notificationRepo.create).toHaveBeenCalledTimes(1);
+    const notif = (deps.notificationRepo.create as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(notif.channel_id).toBe(OWNER_CHANNEL_ID);
+    expect(notif.prioridad).toBe("alta");
+    const mensaje = String((notif.payload as { mensaje: string }).mensaje);
+    expect(mensaje).toContain(CONSENT_ID);
+    expect(mensaje.toLowerCase()).not.toContain("telefono");
+    expect(mensaje.toLowerCase()).not.toContain(FINDER_CHANNEL.chatId);
+  });
+});
+
+describe("connectFoundPet — dueno no localizable (unavailable)", () => {
+  it("devuelve unavailable si la mascota no tiene contacto dueno", async () => {
+    const deps = makeDeps({ ownerContactId: null });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("unavailable");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("devuelve unavailable si el dueno no tiene un canal opt_in para notificar", async () => {
+    const deps = makeDeps({ ownerChannelId: null });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("unavailable");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("devuelve unavailable si el finder es el mismo dueno (auto-conexion)", async () => {
+    const deps = makeDeps({ finderContactId: OWNER_CONTACT_ID });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("unavailable");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("connectFoundPet — fallo (failed)", () => {
+  it("devuelve failed si un repo lanza (nunca propaga la excepcion)", async () => {
+    const deps = makeDeps({ throwOn: "match" });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("failed");
+  });
+
+  it("devuelve failed si la notificacion al dueno lanza", async () => {
+    const deps = makeDeps({ throwOn: "notify" });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("failed");
+  });
+});

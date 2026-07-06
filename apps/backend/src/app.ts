@@ -20,6 +20,7 @@ import { registerRegisterLinkedRoutes } from "./routes/register-linked.js";
 import { registerDeleteSecureRoutes } from "./routes/delete-secure.js";
 import { registerMarkFoundSecureRoutes } from "./routes/mark-found-secure.js";
 import { registerPetMarkFoundSecureRoutes } from "./routes/pet-mark-found-secure.js";
+import { registerPetConnectFoundRoutes } from "./routes/pet-connect-found.js";
 import { registerPersonsMineRoutes } from "./routes/persons-mine.js";
 import { registerPetsMineRoutes } from "./routes/pets-mine.js";
 import { registerNotificationsRoutes } from "./routes/notifications.js";
@@ -135,6 +136,18 @@ export async function buildApp(
   registerPetsMineRoutes(app, {
     channelLinkRepo: deps.channelLinkRepo,
     petRepo: deps.petRepo,
+  });
+  // Conexion AUTOMATICA de mascota encontrada (Slice 2): quien la encontro se conecta
+  // con el DUENO por consentimiento bilateral + relay, sin revelar telefono ni pasar
+  // por un operador. Auth Modelo B (x-bot-secret). Sin gate de menor (las mascotas no
+  // lo tienen). Reusa consent_sessions/relay del reencuentro de personas.
+  registerPetConnectFoundRoutes(app, {
+    channelLinkRepo: deps.channelLinkRepo,
+    secureDeleteRepo: deps.secureDeleteRepo,
+    matchRepo: deps.matchRepo,
+    consentRepo: deps.consentRepo,
+    notificationRepo: deps.notificationRepo,
+    botSecret: deps.botSecret,
   });
   registerNotificationsRoutes(app, {
     notificationRepo: deps.notificationRepo,
