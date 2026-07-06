@@ -2,6 +2,7 @@ import type { EstadoPersona } from "../enums.js";
 import type { ReportRescatadoResult, Reply } from "./state.js";
 import type {
   OwnedPerson,
+  OwnedPet,
   PublicNeed,
   PublicPerson,
   PublicPet,
@@ -34,6 +35,7 @@ export const BUTTON = {
   zonas: "Puntos de encuentro",
   necesidades: "Necesidades",
   rescatado: "Marcar como encontrada",
+  rescatadoMascota: "Marcar mascota como encontrada",
   borrar: "Borrar mi registro",
   ayuda: "Ayuda",
   confirmar: "Confirmar",
@@ -43,6 +45,9 @@ export const BUTTON = {
   // Fase D ("pregunta primero"): quien soy respecto a la persona.
   roleOwner: "Yo lo registré",
   roleFinder: "Yo lo encontré",
+  // Fase D para mascotas: quien soy respecto a la mascota (femenino: "la").
+  roleOwnerPet: "Yo la registré",
+  roleFinderPet: "Yo la encontré",
 } as const;
 
 /** Teclado del menu principal. */
@@ -52,6 +57,7 @@ export function menuButtons(): string[][] {
     [BUTTON.registrarMascota, BUTTON.buscarMascota],
     [BUTTON.zonas, BUTTON.necesidades],
     [BUTTON.rescatado],
+    [BUTTON.rescatadoMascota],
     [BUTTON.borrar],
     [BUTTON.ayuda],
   ];
@@ -503,6 +509,22 @@ export function myPersonsList(persons: readonly OwnedPerson[]): string {
 }
 
 /**
+ * Lista numerada de TUS mascotas (vista del dueno). Espeja `myPersonsList`. Muestra
+ * nombre, tipo, zona y estado en lenguaje claro. El nombre de una mascota puede faltar
+ * ("Sin nombre"). No incluye dato de contacto alguno (guardrail #1).
+ */
+export function myPetsList(pets: readonly OwnedPet[]): string {
+  const header = "Estas son tus mascotas:";
+  const lines = pets.map((p, i) => {
+    const nombre = p.nombre ?? "Sin nombre";
+    const tipo = p.tipo ? ` (${p.tipo})` : "";
+    const zona = p.zona ? `, zona: ${p.zona}` : "";
+    return `${i + 1}. ${nombre}${tipo}${zona} — estado: ${ESTADO_LABEL[p.estado]}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
+/**
  * Teclado para elegir uno de TUS registros: un boton por registro (1, 2...), en filas
  * de tres, mas Cancelar. Tocar evita pegar codigos (lo que antes trababa a la gente).
  */
@@ -613,6 +635,68 @@ export const ASK_ROLE_INVALID =
 export function roleButtons(): string[][] {
   return [[BUTTON.roleOwner], [BUTTON.roleFinder], [BUTTON.cancelar]];
 }
+
+// ── Rescatado de MASCOTA — pregunta de rol y flujo del dueno (Slice 1) ──────────
+//
+// Espeja el rescatado de persona para MASCOTAS. "Marcar mascota como encontrada"
+// pregunta primero si quien escribe REGISTRO a la mascota (dueño) o la ENCONTRO
+// (buscador). El femenino ("la") acompaña el tono: una mascota es "ella" en la copy.
+// La rama del dueño esta completa; la del buscador aun se esta terminando (Slice 2).
+
+export const ASK_ROLE_PET =
+  "¿Quién eres respecto a esta mascota? ¿Tú la registraste, o tú la encontraste?";
+
+export const ASK_ROLE_PET_INVALID =
+  "Por favor, elige una opción: ¿tú la registraste, o tú la encontraste?";
+
+/** Teclado de la pregunta de rol para mascotas: quien la registró / quien la encontró. */
+export function roleButtonsPet(): string[][] {
+  return [[BUTTON.roleOwnerPet], [BUTTON.roleFinderPet], [BUTTON.cancelar]];
+}
+
+/**
+ * Rama ENCONTRADOR de mascota (Slice 1): copy HONESTA de "todavia no disponible".
+ * A diferencia de la persona (que ya tiene el reporte "lo encontré"), reportar una
+ * mascota encontrada aun se esta terminando. No insinuamos un reintento: es una
+ * funcion que todavia no existe, no un fallo transitorio. Nunca enruta a la busqueda
+ * de personas (seria marcar/reportar a una PERSONA por error).
+ */
+export const FOUND_PET_FINDER_SOON =
+  "Por ahora, reportar una mascota encontrada todavia no esta disponible: lo estamos " +
+  "terminando. Muy pronto vas a poder avisar que encontraste una mascota. Gracias por ayudar.";
+
+export const MARK_FOUND_PET_PICK =
+  "Que alegria. Toca el numero de la mascota que quieres marcar como encontrada con vida, " +
+  "o pulsa Cancelar.";
+
+/** Cuando el canal no tiene mascotas propias en este chat: nada que marcar. */
+export const MARK_FOUND_PET_NONE =
+  "No encontramos mascotas tuyas en este chat. Solo puedes marcar las que registraste " +
+  "desde aqui. Si necesitas algo mas, escribe /ayuda.";
+
+export const MARK_FOUND_PET_PICK_INVALID =
+  "No entendi cual elegiste. Toca el numero de la lista, o pulsa Cancelar.";
+
+/**
+ * Pide confirmacion antes de marcar una mascota como encontrada. Aclara que es un
+ * reporte del dueno (sin verificar). Muestra el NOMBRE elegido; si la mascota no tiene
+ * nombre, usa un termino generico y calido.
+ */
+export function markFoundPetConfirm(nombre: string | null): string {
+  const quien = nombre == null || nombre === "" ? "tu mascota" : nombre;
+  return (
+    `Vas a marcar a ${quien} como ENCONTRADA con vida.\n` +
+    "Quedara como reporte tuyo (sin verificar) hasta que una entidad lo confirme. " +
+    "¿Confirmas?"
+  );
+}
+
+export const MARK_FOUND_PET_DONE =
+  "Marcada como encontrada con vida. Gracias por avisar: nadie se queda atras.";
+
+export const MARK_FOUND_PET_FAILED =
+  "No pudimos marcar la mascota ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
 // ── Rescatado — rama ENCONTRADOR ("lo encontré", Fase D) ────────────────────
 //
