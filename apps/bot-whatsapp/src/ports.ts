@@ -1,6 +1,7 @@
 import type {
   ConversationState,
   OwnedPerson,
+  OwnedPet,
   PublicNeed,
   PublicPerson,
   PublicPet,
@@ -132,12 +133,24 @@ export interface BackendClient {
   deleteByChannel(personId: string, channel: ChannelIdentity): Promise<void>;
   markFoundByChannel(personId: string, channel: ChannelIdentity): Promise<void>;
   /**
+   * Marca una MASCOTA como encontrada con vida solo si el canal que lo pide es su dueno
+   * (POST /pets/:id/found-by-channel). Espeja `markFoundByChannel`; el backend autoriza
+   * por canal y reutiliza `NotOwnerError` (403). Slice 1 de mascotas.
+   */
+  markPetFoundByChannel(petId: string, channel: ChannelIdentity): Promise<void>;
+  /**
    * Lista los registros que el DUENO creo desde su canal, para que elija cual
    * marcar/borrar SIN pegar codigos (POST /persons/mine-by-channel). Devuelve la
    * vista del dueno (`OwnedPerson`): SIN contacto (guardrail #1). Canal desconocido o
    * sin registros => lista vacia.
    */
   listMyPersons(channel: ChannelIdentity): Promise<readonly OwnedPerson[]>;
+  /**
+   * Lista las MASCOTAS que el DUENO creo desde su canal (POST /pets/mine-by-channel).
+   * Espeja `listMyPersons`: devuelve la vista del dueno (`OwnedPet`), SIN contacto
+   * (guardrail #1). Canal desconocido o sin mascotas => lista vacia.
+   */
+  listMyPets(channel: ChannelIdentity): Promise<readonly OwnedPet[]>;
   searchPersons(
     query: string,
     zona?: string,

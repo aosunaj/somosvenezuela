@@ -6,6 +6,7 @@ import {
   FakeBackend,
   FakeTransport,
   ownedPersonFixture,
+  ownedPetFixture,
   publicNeedFixture,
   publicPersonFixture,
   publicPetFixture,
@@ -586,6 +587,75 @@ describe("rescatado seguro por canal (elige de TUS registros, sin pegar codigos)
     expect(conversation).toContain("No pudimos marcar el registro");
     expect(conversation).not.toContain("403");
     expect(conversation).not.toContain("dueno");
+  });
+});
+
+// Slice 1 de mascotas (core, compartida con Telegram): "Marcar mascota como encontrada"
+// pregunta el ROL antes de listar. "Yo la registré" (dueno) recorre lista -> elige ->
+// confirma -> markPetFoundByChannel. "Yo la encontré" muestra el stub honesto y NUNCA
+// enruta a la busqueda de personas (trap latente).
+describe("rescatado de mascota por canal (rama DUENO, elige de TUS mascotas)", () => {
+  const SYNTH_ID = "11111111-1111-4111-8111-111111111111";
+
+  it("pregunta el rol; elijo dueno, listo mis mascotas, elijo el 1 y confirmo: llama a markPetFoundByChannel con id y canal", async () => {
+    const backend = new FakeBackend({ myPetsResults: [ownedPetFixture()] });
+    const { deps, transport, sessions } = makeDeps(backend);
+
+    await send(deps, WA, BUTTON.rescatadoMascota, BUTTON.roleOwnerPet, "1", BUTTON.confirmar);
+
+    expect(backend.listMyPetsCalls).toHaveLength(1);
+    expect(backend.markPetFoundCalls).toHaveLength(1);
+    expect(backend.markPetFoundCalls[0]?.petId).toBe(SYNTH_ID);
+    expect(backend.markPetFoundCalls[0]?.channel).toEqual({
+      plataforma: "whatsapp",
+      chatId: WA,
+    });
+    // Nunca toca datos de persona.
+    expect(backend.listMyPersonsCalls).toHaveLength(0);
+    expect(backend.markFoundCalls).toHaveLength(0);
+
+    expect(transport.allText().toLowerCase()).toContain("encontrada con vida");
+    expect(sessions.get(WA)).toEqual({ flow: "idle" });
+  });
+
+  it("sin mascotas propias avisa y no llama a marcado", async () => {
+    const backend = new FakeBackend({ myPetsResults: [] });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, WA, BUTTON.rescatadoMascota, BUTTON.roleOwnerPet);
+
+    expect(backend.listMyPetsCalls).toHaveLength(1);
+    expect(backend.markPetFoundCalls).toHaveLength(0);
+    expect(transport.allText().toLowerCase()).toContain("no encontramos mascotas");
+  });
+
+  it("ante un 403 (no es el dueno) responde el fallo amable sin revelar la causa", async () => {
+    const backend = new FakeBackend({ myPetsResults: [ownedPetFixture()], markPetFoundNotOwner: true });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, WA, BUTTON.rescatadoMascota, BUTTON.roleOwnerPet, "1", BUTTON.confirmar);
+
+    expect(backend.markPetFoundCalls).toHaveLength(1);
+    const conversation = transport.allText();
+    expect(conversation).toContain("No pudimos marcar la mascota");
+    expect(conversation).not.toContain("403");
+    expect(conversation).not.toContain("dueno");
+  });
+});
+
+describe("rescatado de mascota por canal (rama ENCONTRADOR, Slice 1): stub honesto sin busqueda de persona", () => {
+  it("'Yo la encontré' muestra el stub honesto y NUNCA busca ni reporta a una persona", async () => {
+    const backend = new FakeBackend();
+    const { deps, transport, sessions } = makeDeps(backend);
+
+    await send(deps, WA, BUTTON.rescatadoMascota, BUTTON.roleFinderPet);
+
+    expect(transport.allText().toLowerCase()).toMatch(/no esta disponible|terminando/);
+    // Trap latente: NUNCA arranca la busqueda de personas ni reporta a una persona.
+    expect(backend.searchCalls).toHaveLength(0);
+    expect(backend.markFoundCalls).toHaveLength(0);
+    expect(backend.markPetFoundCalls).toHaveLength(0);
+    expect(sessions.get(WA)).toEqual({ flow: "idle" });
   });
 });
 

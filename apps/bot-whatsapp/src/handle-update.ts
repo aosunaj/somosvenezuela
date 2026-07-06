@@ -296,6 +296,16 @@ async function executeEffect(
         return null;
       }
     }
+    case "list_my_pets": {
+      try {
+        // El dueno lista SUS mascotas para marcar (autoriza por canal). Espeja
+        // list_my_persons: vista del dueno (sin contacto), fallo -> null.
+        const pets = await backend.listMyPets(channel);
+        return { type: "list_my_pets", pets };
+      } catch {
+        return null;
+      }
+    }
     case "list_zones": {
       try {
         // Lectura publica del mapa (sin contacto). El fallo lo gestiona el adaptador.
@@ -335,6 +345,19 @@ async function executeEffect(
         // la maquina muestra MARK_FOUND_FAILED sin revelar si el registro existe ni
         // de quien es (guardrail #1: no confirmar pertenencia a un tercero).
         return { type: "mark_found", ok: false };
+      }
+    }
+    case "mark_found_pet": {
+      try {
+        // El backend autoriza con el vinculo del canal (solo el dueno puede marcar).
+        // Espeja mark_found para mascotas (Slice 1).
+        await backend.markPetFoundByChannel(effect.petId, channel);
+        return { type: "mark_found_pet", ok: true };
+      } catch {
+        // 403 (no es el dueno) y cualquier otro fallo se modelan IGUAL como ok:false:
+        // la maquina muestra MARK_FOUND_PET_FAILED sin revelar si el registro existe
+        // ni de quien es (guardrail #1).
+        return { type: "mark_found_pet", ok: false };
       }
     }
     case "request_reunion": {
