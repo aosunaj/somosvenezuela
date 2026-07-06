@@ -56,6 +56,7 @@ function makeDeps(): AppDeps {
       anonymizeAuditContact: vi.fn(),
       getExpiredPendingConsents: vi.fn().mockResolvedValue([]),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
+      declineConsent: vi.fn().mockResolvedValue(undefined),
       // La sesión tiene a SEARCHER_CHAN y REGISTRANT_CHAN como partes.
       getConsentParties: vi.fn().mockResolvedValue({
         searcherChannelId: SEARCHER_CHAN,
