@@ -185,10 +185,13 @@ describe("POST /relay/:id/forward", () => {
     expect(String((arg.payload as { mensaje: string }).mensaje)).toContain("plaza norte");
   });
 
-  it("403 si el canal emisor NO participa del relay", async () => {
+  it("404 si el emisor no tiene un relay ACTIVO que coincida (canal ajeno o relay cerrado) — no reenvia", async () => {
     const deps = makeDeps();
-    (deps.channelLinkRepo as { findChannelIdByChannel: ReturnType<typeof vi.fn> })
-      .findChannelIdByChannel.mockResolvedValue("c0000009-0000-4000-8000-000000000009");
+    // getActiveRelay valida pertenencia Y estado activo en un paso (igual que /close):
+    // sin relay activo para el emisor -> 404, sin reenviar. Cubre canal ajeno.
+    (deps.relayRepo as { getActiveRelay: ReturnType<typeof vi.fn> }).getActiveRelay.mockResolvedValue(
+      null,
+    );
     const app = await buildApp(deps);
     const res = await app.inject({
       method: "POST",
@@ -196,7 +199,26 @@ describe("POST /relay/:id/forward", () => {
       headers: BOT_HEADERS,
       payload: { text: "hola", channel: { plataforma: "telegram", chatId: CHAT_ID } },
     });
-    expect(res.statusCode).toBe(403);
+    expect(res.statusCode).toBe(404);
+    expect(deps.notificationRepo.create as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
+  });
+
+  // Retiro de consentimiento: si una parte CERRO el relay, getActiveRelay ya no lo
+  // devuelve (o devuelve otro), asi que NO se puede seguir reenviando a esa conversacion.
+  it("404 y NO reenvia si el relay activo del emisor no coincide con el id del path (relay cerrado)", async () => {
+    const deps = makeDeps();
+    (deps.relayRepo as { getActiveRelay: ReturnType<typeof vi.fn> }).getActiveRelay.mockResolvedValue({
+      relayId: "e0000009-0000-4000-8000-000000000009",
+      otherChannelId: OTHER_CHANNEL_ID,
+    });
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/relay/${RELAY_ID}/forward`,
+      headers: BOT_HEADERS,
+      payload: { text: "hola", channel: { plataforma: "telegram", chatId: CHAT_ID } },
+    });
+    expect(res.statusCode).toBe(404);
     expect(deps.notificationRepo.create as ReturnType<typeof vi.fn>).not.toHaveBeenCalled();
   });
 

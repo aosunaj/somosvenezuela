@@ -257,7 +257,6 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
         200: z.object({ ok: z.literal(true) }).strict(),
         400: errorResponseSchema,
         401: errorResponseSchema,
-        403: errorResponseSchema,
         404: errorResponseSchema,
       },
     },
@@ -280,21 +279,16 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
         return reply.code(404).send(apiError("not_found", "Relay no encontrado."));
       }
 
-      // 2) Leer las partes del relay. Sin relay -> 404.
-      const parties = await deps.relayRepo.getRelayParties(relayId);
-      if (parties === null) {
-        return reply.code(404).send(apiError("not_found", "Relay no encontrado."));
+      // 2) AUTORIZACION + ESTADO en un paso (igual que /relay/:id/close): getActiveRelay
+      //    devuelve el relay ACTIVO del emisor. Si el emisor no participa, o si una parte
+      //    ya CERRO el relay (retiro del consentimiento), no hay relay activo que coincida
+      //    -> 404. Asi NUNCA se reenvia a una conversacion cerrada ni a un relay ajeno.
+      const relay = await deps.relayRepo.getActiveRelay(callerChannelId);
+      if (relay === null || relay.relayId !== relayId) {
+        return reply.code(404).send(apiError("not_found", "Relay no encontrado o ya cerrado."));
       }
 
-      // 3) AUTORIZACION: el emisor DEBE ser una de las dos partes del relay. Canal
-      //    ajeno -> 403 (no reenviamos a un relay del que no participa).
-      const isPartyA = callerChannelId === parties.partyAChannelId;
-      const isPartyB = callerChannelId === parties.partyBChannelId;
-      if (!isPartyA && !isPartyB) {
-        return reply.code(403).send(apiError("forbidden", "Este canal no participa en el relay."));
-      }
-
-      // 4) DEFENSA EN PROFUNDIDAD (guardrail #1): re-escanear el contenido. Si detecta
+      // 3) DEFENSA EN PROFUNDIDAD (guardrail #1): re-escanear el contenido. Si detecta
       //    un telefono, NO reenviamos (el intercambio de contacto es un paso aparte y
       //    explicito, /compartir_contacto). El emisor ya fue avisado por el intercept
       //    del bot; aqui simplemente rechazamos por seguridad.
@@ -303,11 +297,10 @@ export function registerRelayRoutes(app: FastifyInstance, deps: AppDeps): void {
         return reply.code(400).send(apiError("phone_detected", scan.reason));
       }
 
-      // 5) Encolar la notificacion a la OTRA parte (nunca al emisor). El poller del
+      // 4) Encolar la notificacion a la OTRA parte (nunca al emisor). El poller del
       //    bot del otro lado la entrega. Sin PII: solo el texto (ya escaneado).
-      const otherChannelId = isPartyA ? parties.partyBChannelId : parties.partyAChannelId;
       await deps.notificationRepo.create({
-        channel_id: otherChannelId,
+        channel_id: relay.otherChannelId,
         tipo: "info",
         prioridad: "normal",
         payload: { mensaje: text },
