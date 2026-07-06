@@ -448,6 +448,14 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         // unica puerta es el consentimiento bilateral, NO un operador. Sin este filtro
         // se acumulaban aqui sin poder cerrarse. person_id IS NOT NULL los excluye.
         .not("person_id", "is", null)
+        // Gap 7: la cola es SOLO de matches PROPUESTOS por la IA a partir de una busqueda
+        // (search_id set). La conexion de PERSONA encontrada (rama "encontre a esta
+        // persona") crea un match con person_id set pero search_id null, y su unica puerta
+        // es el consentimiento bilateral — NO un operador. person_id IS NOT NULL no la
+        // excluye (tiene persona); search_id IS NOT NULL si. Preserva FIX 3 (mascotas
+        // siguen excluidas por person_id null) y anade la exclusion de la conexion de
+        // persona sin tocar la logica de mascota.
+        .not("search_id", "is", null)
         // Mayor score primero (mas probable); a igualdad, los mas antiguos antes.
         .order("score", { ascending: false })
         .order("created_at", { ascending: true })
