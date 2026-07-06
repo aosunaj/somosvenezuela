@@ -39,6 +39,8 @@ function makeDeps(opts: { ownerContactId?: string | null } = {}): PetConnectFoun
       create: vi.fn().mockResolvedValue({ id: "a0000000-0000-4000-8000-000000000001" }),
     },
     consentRepo: {
+      // Anti-spam (FIX 4): sin sesion pendiente previa entre finder y dueno.
+      findPendingBetween: vi.fn().mockResolvedValue(null),
       openConsentSession: vi.fn().mockResolvedValue("d0000000-0000-4000-8000-000000000001"),
       acceptConsent: vi.fn().mockResolvedValue("accepted_one"),
     },

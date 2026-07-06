@@ -37,7 +37,10 @@ export interface ConnectFoundPetDeps {
   readonly channelLinkRepo: Pick<ChannelLinkRepo, "ensureChannel" | "findChannelIdByContact">;
   readonly secureDeleteRepo: Pick<SecureDeleteRepo, "getPetContactId">;
   readonly matchRepo: Pick<MatchRepo, "create">;
-  readonly consentRepo: Pick<ConsentRepo, "openConsentSession" | "acceptConsent">;
+  readonly consentRepo: Pick<
+    ConsentRepo,
+    "openConsentSession" | "acceptConsent" | "findPendingBetween"
+  >;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
 
@@ -86,6 +89,13 @@ export async function connectFoundPet(
 
     // 4) Guarda de auto-conexion: si el finder ES el dueno, no hay nada que conectar.
     if (finderContactId === ownerContactId) return { status: "unavailable" };
+
+    // 4b) ANTI-SPAM / IDEMPOTENCIA: si ya hay una consent_session PENDIENTE entre este
+    //     finder y este dueno, NO abrimos otra ni volvemos a notificar. Sin esto, un
+    //     finder podria disparar "alguien encontro tu mascota" en bucle al dueno. La
+    //     sesion existente sigue su curso; devolvemos 'requested' (ya se solicito).
+    const existing = await deps.consentRepo.findPendingBetween(finderChannelId, ownerChannelId);
+    if (existing !== null) return { status: "requested" };
 
     // 5) Match de la conexion: pet_id set, search_id null (sin busqueda ficticia).
     const match = await deps.matchRepo.create({

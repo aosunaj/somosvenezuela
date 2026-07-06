@@ -7,6 +7,7 @@ import { createConsentRepo } from "../src/repos/consent.js";
 // SINTETICOS sin PII.
 
 const REGISTRANT_CHAN = "e0000000-0000-4000-8000-000000000001";
+const SEARCHER_CHAN = "e0000000-0000-4000-8000-00000000000a";
 const CONSENT_ID = "d0000000-0000-4000-8000-000000000001";
 
 interface EqCall {
@@ -55,6 +56,30 @@ describe("ConsentRepo.findPendingByRegistrantChannel (Model B owner-accept loop)
   it("devuelve null cuando no hay una sesion pendiente para ese canal registrante", async () => {
     const repo = createConsentRepo(makeCapturingClient(null, []));
     const result = await repo.findPendingByRegistrantChannel(REGISTRANT_CHAN);
+    expect(result).toBeNull();
+  });
+});
+
+describe("ConsentRepo.findPendingBetween (anti-spam de connectFoundPet)", () => {
+  it("filtra por searcher_channel_id + registrant_channel_id + state='pending' y devuelve el consentId", async () => {
+    const eqCalls: EqCall[] = [];
+    const repo = createConsentRepo(makeCapturingClient({ id: CONSENT_ID }, eqCalls));
+
+    const result = await repo.findPendingBetween(SEARCHER_CHAN, REGISTRANT_CHAN);
+
+    expect(result).toEqual({ consentId: CONSENT_ID });
+
+    const searcherEq = eqCalls.find((c) => c.column === "searcher_channel_id");
+    expect(searcherEq?.value).toBe(SEARCHER_CHAN);
+    const registrantEq = eqCalls.find((c) => c.column === "registrant_channel_id");
+    expect(registrantEq?.value).toBe(REGISTRANT_CHAN);
+    const stateEq = eqCalls.find((c) => c.column === "state");
+    expect(stateEq?.value).toBe("pending");
+  });
+
+  it("devuelve null cuando no hay una sesion pendiente entre ese par de canales", async () => {
+    const repo = createConsentRepo(makeCapturingClient(null, []));
+    const result = await repo.findPendingBetween(SEARCHER_CHAN, REGISTRANT_CHAN);
     expect(result).toBeNull();
   });
 });

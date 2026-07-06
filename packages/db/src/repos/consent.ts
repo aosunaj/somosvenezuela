@@ -179,6 +179,25 @@ export interface ConsentRepo {
    * nunca PII.
    */
   findPendingByRegistrantChannel(channelId: string): Promise<PendingConsentRef | null>;
+
+  /**
+   * Busca la consent_session PENDIENTE más reciente entre un par de canales
+   * (searcher = quien inicia, registrant = a quien se notifica). Anti-spam de
+   * connectFoundPet: si ya hay una conexión de mascota pendiente entre el mismo
+   * finder y el mismo dueño, NO se abre otra ni se vuelve a notificar.
+   *
+   * SELECT id FROM consent_sessions
+   *   WHERE searcher_channel_id = searcherChannelId
+   *     AND registrant_channel_id = registrantChannelId
+   *     AND state = 'pending'
+   *   ORDER BY created_at DESC LIMIT 1.
+   *
+   * Devuelve null si no hay ninguna. Solo el id; nunca PII.
+   */
+  findPendingBetween(
+    searcherChannelId: string,
+    registrantChannelId: string,
+  ): Promise<PendingConsentRef | null>;
 }
 
 // ── Implementación ──────────────────────────────────────────────────────────
@@ -369,6 +388,37 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
 
       if (error) {
         throw new DbError(`findPendingByRegistrantChannel falló: ${error.message}`, error.code);
+      }
+      if (!data) return null;
+
+      return { consentId: data.id };
+    },
+
+    async findPendingBetween(
+      searcherChannelId: string,
+      registrantChannelId: string,
+    ): Promise<PendingConsentRef | null> {
+      // SELECT id FROM consent_sessions
+      // WHERE searcher_channel_id = searcherChannelId
+      //   AND registrant_channel_id = registrantChannelId
+      //   AND state = 'pending'
+      // ORDER BY created_at DESC LIMIT 1
+      //
+      // Anti-spam: si el finder ya tiene una conexión pendiente con el mismo dueño,
+      // el llamador (connectFoundPet) NO abre otra ni re-notifica. 'pending' es el
+      // único estado no terminal (judgment-r3 item 8).
+      const { data, error } = await client
+        .from("consent_sessions")
+        .select("id")
+        .eq("searcher_channel_id", searcherChannelId)
+        .eq("registrant_channel_id", registrantChannelId)
+        .eq("state", CONSENT_SESSION_STATES.PENDING)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`findPendingBetween falló: ${error.message}`, error.code);
       }
       if (!data) return null;
 

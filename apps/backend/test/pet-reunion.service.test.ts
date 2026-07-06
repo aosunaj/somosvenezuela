@@ -23,6 +23,8 @@ function makeDeps(overrides: {
   ownerChannelId?: string | null;
   finderContactId?: string;
   throwOn?: "match" | "consent" | "accept" | "notify";
+  /** consent_session PENDIENTE existente entre finder y dueno (anti-spam FIX 4). */
+  pendingBetween?: { consentId: string } | null;
 } = {}): ConnectFoundPetDeps {
   const ownerContactId =
     overrides.ownerContactId === undefined ? OWNER_CONTACT_ID : overrides.ownerContactId;
@@ -47,6 +49,8 @@ function makeDeps(overrides: {
       }),
     },
     consentRepo: {
+      // Anti-spam (FIX 4): sin sesion pendiente previa por defecto.
+      findPendingBetween: vi.fn().mockResolvedValue(overrides.pendingBetween ?? null),
       openConsentSession: vi.fn().mockImplementation(async () => {
         if (overrides.throwOn === "consent") throw new Error("db caido (sintetico)");
         return CONSENT_ID;
@@ -125,6 +129,45 @@ describe("connectFoundPet — dueno no localizable (unavailable)", () => {
     expect(result.status).toBe("unavailable");
     expect(deps.matchRepo.create).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("connectFoundPet — anti-spam / idempotencia (FIX 4)", () => {
+  it("si ya hay una consent_session pendiente entre finder y dueno, NO crea otra ni re-notifica", async () => {
+    const deps = makeDeps({ pendingBetween: { consentId: CONSENT_ID } });
+
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    // La conexion ya estaba solicitada: devolvemos 'requested' sin duplicar nada.
+    expect(result.status).toBe("requested");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("dos connectFoundPet rapidos para el mismo finder+dueno -> EXACTAMENTE una notificacion", async () => {
+    const deps = makeDeps();
+    // findPendingBetween: null la primera vez (no hay sesion), la sesion recien
+    // abierta la segunda vez (simula el estado tras la primera llamada).
+    let opened = false;
+    (deps.consentRepo.findPendingBetween as ReturnType<typeof vi.fn>).mockImplementation(
+      async () => (opened ? { consentId: CONSENT_ID } : null),
+    );
+    (deps.consentRepo.openConsentSession as ReturnType<typeof vi.fn>).mockImplementation(
+      async () => {
+        opened = true;
+        return CONSENT_ID;
+      },
+    );
+
+    const first = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    const second = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    expect(first.status).toBe("requested");
+    expect(second.status).toBe("requested");
+    // Solo la PRIMERA llamada abre sesion, crea match y notifica al dueno.
+    expect(deps.notificationRepo.create).toHaveBeenCalledTimes(1);
+    expect(deps.matchRepo.create).toHaveBeenCalledTimes(1);
   });
 });
 
