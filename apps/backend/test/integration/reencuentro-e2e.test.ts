@@ -173,8 +173,9 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
         return { id: "n-rescatado" };
       }),
     };
-    const personRepo: Pick<PersonRepo, "isMinorById"> = {
+    const personRepo: Pick<PersonRepo, "isMinorById" | "getEstadoById"> = {
       isMinorById: vi.fn().mockResolvedValue(false),
+      getEstadoById: vi.fn().mockResolvedValue("desaparecida"),
     };
     const searchRepo: Pick<SearchRepo, "isMinorByContactId"> = {
       isMinorByContactId: vi.fn().mockResolvedValue(false),
@@ -228,8 +229,9 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
   it("reportRescatado → human_review si el buscador es menor (guardrail #2)", async () => {
     const { reportRescatado } = await import("../../src/services/rescatado.js");
 
-    const personRepo: Pick<PersonRepo, "isMinorById"> = {
+    const personRepo: Pick<PersonRepo, "isMinorById" | "getEstadoById"> = {
       isMinorById: vi.fn().mockResolvedValue(false),
+      getEstadoById: vi.fn().mockResolvedValue("desaparecida"),
     };
     const searchRepo: Pick<SearchRepo, "isMinorByContactId"> = {
       isMinorByContactId: vi.fn().mockResolvedValue(true), // BUSCADOR MENOR

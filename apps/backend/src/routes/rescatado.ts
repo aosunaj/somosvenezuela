@@ -33,8 +33,6 @@ const bodySchema = z
         chatId: z.string().trim().min(1),
       })
       .strict(),
-    /** Estado actual del registrante, si se conoce (gate de fallecida). */
-    registrantEstado: z.string().optional(),
   })
   .strict();
 
@@ -94,7 +92,7 @@ export function registerRescatadoRoutes(
         return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
       }
 
-      const { personId, channel, registrantEstado } = request.body;
+      const { personId, channel } = request.body;
 
       // Resolver el lado buscador/finder desde el canal: channel_id interno (requerido por
       // el servicio) y contact_id real (para el gate de menores del buscador, fail-closed).
@@ -114,7 +112,6 @@ export function registerRescatadoRoutes(
         searcherChannelId,
         // Explicitly exclude undefined values to satisfy exactOptionalPropertyTypes
         ...(searcherContactId !== null ? { searcherContactId } : {}),
-        ...(registrantEstado !== undefined ? { registrantEstado } : {}),
       });
 
       return reply.code(200).send({

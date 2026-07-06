@@ -33,6 +33,8 @@ const CONSENT_ID = "eeeeeeee-0000-4000-8000-000000000005";
 interface Overrides {
   registrantIsMinor?: boolean;
   searcherIsMinor?: boolean;
+  /** Estado del registrante que devuelve el fake personRepo.getEstadoById (default no-fallecida). */
+  registrantEstado?: string | null;
   ownerContactId?: string | null;
   ownerChannelId?: string | null;
   pendingBetween?: { consentId: string } | null;
@@ -46,9 +48,15 @@ function makeDeps(overrides: Overrides = {}): RescatadoDeps {
   const ownerChannelId =
     overrides.ownerChannelId === undefined ? OWNER_CHANNEL_ID : overrides.ownerChannelId;
 
+  // Estado del registrante resuelto server-side (getEstadoById). Default 'desaparecida'
+  // (no fallecida) para que el camino feliz auto-conecte.
+  const registrantEstado =
+    overrides.registrantEstado === undefined ? "desaparecida" : overrides.registrantEstado;
+
   return {
     personRepo: {
       isMinorById: vi.fn().mockResolvedValue(overrides.registrantIsMinor ?? false),
+      getEstadoById: vi.fn().mockResolvedValue(registrantEstado),
     },
     searchRepo: {
       isMinorByContactId: vi.fn().mockResolvedValue(overrides.searcherIsMinor ?? false),
@@ -190,25 +198,31 @@ describe("reportRescatado — gates obligatorios (human_review, sin consent)", (
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
   });
 
-  it("registrante fallecida → human_review; NO abre consent", async () => {
-    const deps = makeDeps();
+  it("registrante fallecida (estado resuelto server-side) → human_review; NO abre consent, NO crea match, NO notifica", async () => {
+    // El estado se resuelve DENTRO del servicio via personRepo.getEstadoById, no viene
+    // en el input: aunque el caller (bot) solo mande { personId, channel }, el gate dispara.
+    const deps = makeDeps({ registrantEstado: "fallecida" });
 
-    const result = await reportRescatado(deps, makeInput({ registrantEstado: "fallecida" }));
+    const result = await reportRescatado(deps, makeInput());
 
     expect(result.outcome).toBe("human_review");
+    // El estado se resolvio server-side desde la persona.
+    expect(deps.personRepo.getEstadoById).toHaveBeenCalledWith(PERSON_ID);
+    // Un fallecido JAMAS auto-conecta: sin match, sin consent, sin notificacion al dueno.
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 
   it("el gate de menor va ANTES que el de fallecida (menor tiene prioridad)", async () => {
-    const deps = makeDeps({ registrantIsMinor: true });
+    const deps = makeDeps({ registrantIsMinor: true, registrantEstado: "fallecida" });
 
-    const result = await reportRescatado(
-      deps,
-      makeInput({ registrantEstado: "fallecida" }),
-    );
+    const result = await reportRescatado(deps, makeInput());
 
     expect(result.outcome).toBe("human_review");
     expect(deps.personRepo.isMinorById).toHaveBeenCalled();
+    // El gate de menor corta ANTES de resolver el estado.
+    expect(deps.personRepo.getEstadoById).not.toHaveBeenCalled();
   });
 });
 

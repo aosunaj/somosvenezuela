@@ -56,6 +56,8 @@ function makeFakeClient(captured: Captured, options: FakeClientOptions = {}): Db
       order: () => builder,
       limit: () => builder,
       returns: () => builder,
+      // Lectura puntual (getEstadoById): select().eq().maybeSingle() → primera fila o null.
+      maybeSingle: () => Promise.resolve({ data: rows[0] ?? null, error }),
       then: (resolve: (v: unknown) => unknown) => resolve(result),
     };
     return builder;
@@ -177,5 +179,53 @@ describe("personRepo.listByContact (lista del dueno, sin contacto)", () => {
     const repo = createPersonRepo(makeFakeClient(captured, { rows: [] }));
 
     expect(await repo.listByContact(CONTACT_ID)).toEqual([]);
+  });
+});
+
+// getEstadoById es la LECTURA INTERNA de routing que alimenta el gate de 'fallecida'
+// del flujo de rescatado (server-side): jamas debe auto-conectar una persona fallecida.
+// Lee la tabla base `persons` (nunca persons_public) y devuelve el estado o null si la
+// persona no existe. Datos SINTETICOS.
+describe("personRepo.getEstadoById (lectura de estado para routing)", () => {
+  it("devuelve el estado de una persona existente leyendo la tabla base persons", async () => {
+    const captured = makeCaptured();
+    const repo = createPersonRepo(
+      makeFakeClient(captured, { rows: [{ id: PERSON_ID, estado: "desaparecida" }] }),
+    );
+
+    const estado = await repo.getEstadoById(PERSON_ID);
+
+    expect(estado).toBe("desaparecida");
+    // Lee la tabla base persons (no la vista publica).
+    expect(captured.fromRelations).toContain("persons");
+    expect(captured.fromRelations).not.toContain("persons_public");
+    // Proyecta la columna estado y filtra por el id correcto.
+    expect(captured.selects.join(" ")).toContain("estado");
+    expect(captured.filters).toEqual([{ column: "id", value: PERSON_ID }]);
+  });
+
+  it("devuelve 'fallecida' cuando la persona esta marcada como fallecida", async () => {
+    const captured = makeCaptured();
+    const repo = createPersonRepo(
+      makeFakeClient(captured, { rows: [{ id: PERSON_ID, estado: "fallecida" }] }),
+    );
+
+    expect(await repo.getEstadoById(PERSON_ID)).toBe("fallecida");
+  });
+
+  it("devuelve null cuando la persona no existe (fila no encontrada)", async () => {
+    const captured = makeCaptured();
+    const repo = createPersonRepo(makeFakeClient(captured, { rows: [] }));
+
+    expect(await repo.getEstadoById(PERSON_ID)).toBeNull();
+  });
+
+  it("propaga un DbError si la lectura falla", async () => {
+    const captured = makeCaptured();
+    const repo = createPersonRepo(
+      makeFakeClient(captured, { error: { message: "fallo sintetico", code: "X" } }),
+    );
+
+    await expect(repo.getEstadoById(PERSON_ID)).rejects.toThrow();
   });
 });

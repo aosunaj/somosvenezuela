@@ -58,16 +58,11 @@ export interface RescatadoInput {
    * == dueno).
    */
   readonly searcherContactId?: string;
-  /**
-   * Estado actual del registrante, si el caller lo conoce. Si es 'fallecida', va a
-   * revision humana (nunca auto-conecta).
-   */
-  readonly registrantEstado?: string;
 }
 
 /** Dependencias inyectadas al servicio (subconjunto minimo de cada repo). */
 export interface RescatadoDeps {
-  readonly personRepo: Pick<PersonRepo, "isMinorById">;
+  readonly personRepo: Pick<PersonRepo, "isMinorById" | "getEstadoById">;
   readonly searchRepo: Pick<SearchRepo, "isMinorByContactId">;
   readonly secureDeleteRepo: Pick<SecureDeleteRepo, "getPersonContactId">;
   readonly channelLinkRepo: Pick<ChannelLinkRepo, "findChannelIdByContact">;
@@ -115,7 +110,11 @@ export async function reportRescatado(
   }
 
   // ── Gate 3: registrante fallecida (nunca auto-conecta). ──────────────────────
-  if (input.registrantEstado === "fallecida") {
+  // El estado se resuelve SERVER-SIDE desde la persona (el caller solo manda personId):
+  // el gate no puede depender de un campo del input que el bot nunca envia. Una muerte
+  // solo llega aqui verificada (rules.ts), pero aun asi va a revision humana (guardrail #3).
+  const registrantEstado = await deps.personRepo.getEstadoById(input.personId);
+  if (registrantEstado === "fallecida") {
     return { outcome: "human_review" };
   }
 

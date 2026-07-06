@@ -31,12 +31,19 @@ const SYNTH_MATCH_ID = "a0000000-0000-4000-8000-000000000009";
 const BOT_SECRET = "test-bot-secret";
 const BOT_HEADERS = { "x-bot-secret": BOT_SECRET };
 
-function makeFakeDeps(registrantIsMinor = false): RescatadoRouteDeps {
+function makeFakeDeps(
+  registrantIsMinor = false,
+  registrantEstado = "desaparecida",
+): RescatadoRouteDeps {
   return {
     botSecret: BOT_SECRET,
     personRepo: {
       async isMinorById(_id) {
         return registrantIsMinor;
+      },
+      // Estado resuelto server-side (gate de fallecida). Default no-fallecida → auto-conecta.
+      async getEstadoById(_id) {
+        return registrantEstado;
       },
     },
     searchRepo: {
@@ -215,6 +222,27 @@ describe("POST /rescatado — ruta", () => {
 describe("POST /rescatado — outcome human_review", () => {
   it("200 con outcome='human_review' cuando registrante es menor", async () => {
     await buildApp(makeFakeDeps(true)); // registrantIsMinor=true
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/rescatado",
+      headers: BOT_HEADERS,
+      payload: {
+        personId: SYNTH_PERSON_ID,
+        channel: { plataforma: "telegram", chatId: "tg-100" },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as { ok: boolean; outcome: string };
+    expect(body.ok).toBe(true);
+    expect(body.outcome).toBe("human_review");
+  });
+
+  it("200 con outcome='human_review' cuando el registrante esta fallecido (gate resuelto server-side)", async () => {
+    // El bot solo manda { personId, channel }; el estado 'fallecida' se resuelve dentro
+    // del backend (personRepo.getEstadoById). Guardrail #3: un fallecido nunca auto-conecta.
+    await buildApp(makeFakeDeps(false, "fallecida"));
 
     const res = await app.inject({
       method: "POST",

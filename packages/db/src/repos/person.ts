@@ -84,6 +84,13 @@ export interface PersonRepo {
    */
   isMinorById(personId: string): Promise<boolean>;
   /**
+   * LECTURA INTERNA (routing). Estado actual de una persona (columna `estado`).
+   * Lee la tabla base `persons` (NUNCA persons_public). Returns null si la persona
+   * no existe. Alimenta el gate de 'fallecida' del flujo de rescatado: una persona
+   * fallecida jamas debe auto-conectarse; va a revision humana (guardrail #3).
+   */
+  getEstadoById(personId: string): Promise<string | null>;
+  /**
    * LECTURA INTERNA (consent). Estado de verificación de identidad de una persona.
    * Lee verification_question / verification_answer_hash de la tabla base.
    * NUNCA de persons_public (esas columnas están excluidas de la vista pública).
@@ -266,6 +273,22 @@ export function createPersonRepo(client: DbClient): PersonRepo {
         edad: data.edad,
         tieneRefuerzoMinors: data.minors_row != null,
       });
+    },
+
+    async getEstadoById(personId: string): Promise<string | null> {
+      // Lee la tabla BASE persons (nunca persons_public). Devuelve el estado o null si la
+      // persona no existe. Lo consume el gate de 'fallecida' del flujo de rescatado, que
+      // resuelve el estado server-side: una persona fallecida jamas auto-conecta.
+      const { data, error } = await client
+        .from("persons")
+        .select("estado")
+        .eq("id", personId)
+        .maybeSingle<{ estado: string }>();
+
+      if (error) {
+        throw new DbError(`getEstadoById falló: ${error.message}`, error.code);
+      }
+      return data ? data.estado : null;
     },
 
     async getVerificationStatus(personId: string): Promise<VerificationStatus | null> {
