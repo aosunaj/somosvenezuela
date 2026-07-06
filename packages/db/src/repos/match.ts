@@ -43,7 +43,10 @@ const consentimientoEstadoSchema = z.enum([
  * `score` en [0,1]; `metodo` espeja el CHECK del esquema.
  */
 export const matchCreateSchema = z.object({
-  search_id: z.uuid(),
+  // NULLABLE: la conexion de mascota encontrada crea el match con pet_id y SIN
+  // busqueda formal (search_id: null), en vez de persistir una fila `searches`
+  // ficticia. El resto de flujos (matching de personas) sigue pasando un uuid.
+  search_id: z.uuid().nullable(),
   person_id: z.uuid().nullable().optional(),
   pet_id: z.uuid().nullable().optional(),
   score: z.number().min(0).max(1),

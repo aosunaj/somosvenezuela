@@ -37,6 +37,9 @@ function makeFakeClient(
     const builder: Record<string, unknown> = {
       select: () => builder,
       eq: () => builder,
+      // findChannelIdByContact ordena por created_at y limita a 1 (canal mas antiguo).
+      order: () => builder,
+      limit: () => builder,
       insert: (values: Record<string, unknown>) => {
         pendingInsert = values;
         captured.inserts.push({ relation, values });
@@ -164,5 +167,35 @@ describe("channelLinkRepo.findContactByChannel", () => {
 
     const contactId = await repo.findContactByChannel("telegram", "desconocido");
     expect(contactId).toBeNull();
+  });
+});
+
+describe("channelLinkRepo.findChannelIdByContact", () => {
+  it("resuelve el canal preferente (opt_in, mas antiguo) de un contacto", async () => {
+    const existing: ChannelRowSeed = {
+      id: SYNTH_CHANNEL_ID,
+      contact_id: SYNTH_CONTACT_ID,
+      plataforma: "telegram",
+      chat_id: "tg-12345",
+      opt_in: true,
+      created_at: "2026-01-01T00:00:00.000Z",
+    };
+    const captured: Captured = { inserts: [], fromRelations: [] };
+    const repo = createChannelLinkRepo(makeFakeClient(existing, captured));
+
+    const channelId = await repo.findChannelIdByContact(SYNTH_CONTACT_ID);
+
+    expect(channelId).toBe(SYNTH_CHANNEL_ID);
+    // Resuelve el canal desde la tabla channels (nunca expone contacto/telefono).
+    expect(captured.fromRelations).toContain("channels");
+  });
+
+  it("devuelve null cuando el contacto no tiene canal opt_in", async () => {
+    const repo = createChannelLinkRepo(
+      makeFakeClient(null, { inserts: [], fromRelations: [] }),
+    );
+
+    const channelId = await repo.findChannelIdByContact(SYNTH_CONTACT_ID);
+    expect(channelId).toBeNull();
   });
 });

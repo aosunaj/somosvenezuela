@@ -231,6 +231,23 @@ describe("matchRepo.create", () => {
       repo.create({ search_id: SEARCH_ID, person_id: PERSON_ID, score: 1.5, metodo: "trigram" }),
     ).rejects.toThrow();
   });
+
+  it("acepta search_id null con pet_id (conexion de mascota encontrada, sin busqueda formal)", async () => {
+    const capture = emptyCapture();
+    const repo = createMatchRepo(makeFakeClient(null, capture));
+
+    const created = await repo.create({
+      search_id: null,
+      pet_id: PERSON_ID,
+      score: 1,
+      metodo: "exacto",
+    });
+
+    expect(created.search_id).toBeNull();
+    expect(created.pet_id).toBe(PERSON_ID);
+    // El insert persiste search_id null (no se crea una fila de busqueda ficticia).
+    expect(capture.inserts[0]?.values).toMatchObject({ search_id: null, pet_id: PERSON_ID });
+  });
 });
 
 describe("matchRepo.setEstadoRevision", () => {
