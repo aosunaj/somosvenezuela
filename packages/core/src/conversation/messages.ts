@@ -1,5 +1,5 @@
 import type { EstadoPersona } from "../enums.js";
-import type { ReportRescatadoResult, Reply } from "./state.js";
+import type { ConnectFoundPetResult, ReportRescatadoResult, Reply } from "./state.js";
 import type {
   OwnedPerson,
   OwnedPet,
@@ -654,17 +654,6 @@ export function roleButtonsPet(): string[][] {
   return [[BUTTON.roleOwnerPet], [BUTTON.roleFinderPet], [BUTTON.cancelar]];
 }
 
-/**
- * Rama ENCONTRADOR de mascota (Slice 1): copy HONESTA de "todavia no disponible".
- * A diferencia de la persona (que ya tiene el reporte "lo encontré"), reportar una
- * mascota encontrada aun se esta terminando. No insinuamos un reintento: es una
- * funcion que todavia no existe, no un fallo transitorio. Nunca enruta a la busqueda
- * de personas (seria marcar/reportar a una PERSONA por error).
- */
-export const FOUND_PET_FINDER_SOON =
-  "Por ahora, reportar una mascota encontrada todavia no esta disponible: lo estamos " +
-  "terminando. Muy pronto vas a poder avisar que encontraste una mascota. Gracias por ayudar.";
-
 export const MARK_FOUND_PET_PICK =
   "Que alegria. Toca el numero de la mascota que quieres marcar como encontrada con vida, " +
   "o pulsa Cancelar.";
@@ -766,5 +755,81 @@ export function reportRescatadoMessage(status: ReportRescatadoResult["status"]):
       return FOUND_FAILED;
     case "unavailable":
       return FOUND_UNAVAILABLE;
+  }
+}
+
+// ── Mascota — rama ENCONTRADOR ("la encontré", Slice 2): conectar con el dueno ──
+//
+// Quien encuentra una mascota entra a la MISMA busqueda de mascotas (SEARCH_PET_*),
+// elige la que encontro y el sistema la conecta con el DUENO de forma AUTOMATICA:
+// consentimiento bilateral + relay, SIN revelar telefono y SIN pasar por un operador
+// (guardrail #1). El dueno solo recibe un codigo para /aceptar o /rechazar.
+
+/** Pregunta de la rama ENCONTRADOR de mascota: que mascota encontraste. */
+export const SEARCH_PET_FINDER_ASK_QUERY =
+  "Gracias por ayudar. ¿Que mascota encontraste? Escribe su nombre, el tipo " +
+  "(perro, gato...), la raza o la zona.";
+
+/**
+ * Invitacion a elegir la mascota que encontraste, TOCANDO su numero de la lista. Aclara
+ * que avisaremos a su dueno para pedirle permiso (nadie comparte contacto sin doble si).
+ */
+export function foundPetPickPrompt(count: number): string {
+  const elige =
+    count === 1
+      ? "Si es la mascota que encontraste, toca el boton 1."
+      : `Toca el numero de la mascota que encontraste (del 1 al ${count}).`;
+  return (
+    `${elige} Avisaremos a su dueno para pedirle permiso; ` +
+    "nadie comparte su contacto sin el si de ambas partes.\n" +
+    "Si no es ninguna de la lista, pulsa Cancelar."
+  );
+}
+
+export const FOUND_PET_PICK_INVALID =
+  "No entendi cual elegiste. Toca el numero de la lista, o pulsa Cancelar.";
+
+/**
+ * Confirmacion al finder tras iniciar la conexion (status 'requested'). AUN no se
+ * comparte contacto: avisamos al dueno y esperamos su respuesta. Usa el nombre de la
+ * mascota si lo tiene (puede no tenerlo). Mensaje calido y honesto.
+ */
+export function foundPetConnectRequested(nombre?: string): string {
+  const quien = nombre === undefined || nombre === "" ? "esa mascota" : nombre;
+  return (
+    `Gracias por avisar. Le avisamos al dueno de ${quien} y le pedimos permiso para conectarlos. ` +
+    "Si acepta, te pondremos en contacto. Nadie comparte su contacto sin el si de ambas partes."
+  );
+}
+
+/**
+ * Copy HONESTA cuando no se pudo contactar al dueno (mascota sin dueno registrado, dueno
+ * sin canal para notificar, o el finder es el propio dueno). No promete un reintento: no
+ * hay a quien avisar hoy, no es un fallo transitorio (decision de diseno: sin cola).
+ */
+export const FOUND_PET_CONNECT_UNAVAILABLE =
+  "Gracias por avisar. Por ahora no pudimos contactar al dueno de esa mascota. " +
+  "Igual quedo registrado que la viste. Gracias por ayudar a reunir a las mascotas con sus familias.";
+
+/**
+ * Fallo transitorio al iniciar la conexion (red/cold start). A diferencia de
+ * 'unavailable', aqui reintentar SI puede funcionar, asi que la copy invita a esperar.
+ */
+export const FOUND_PET_CONNECT_FAILED =
+  "No pudimos completar la conexion ahora mismo. Es posible que el sistema recien este " +
+  "arrancando: espera un momento e intentalo de nuevo, por favor.";
+
+/** Traduce el `status` de `connect_found_pet` a un mensaje calido (usa el nombre si hay). */
+export function foundPetConnectMessage(
+  status: ConnectFoundPetResult["status"],
+  nombre?: string,
+): string {
+  switch (status) {
+    case "requested":
+      return foundPetConnectRequested(nombre);
+    case "unavailable":
+      return FOUND_PET_CONNECT_UNAVAILABLE;
+    case "failed":
+      return FOUND_PET_CONNECT_FAILED;
   }
 }

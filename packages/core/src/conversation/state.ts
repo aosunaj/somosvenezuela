@@ -92,7 +92,13 @@ export type Effect =
   // confirme. Solo transporta el id publico de la persona (guardrail #1): sin
   // searchId, asi el backend enruta a revision humana (operator_queue) por diseno,
   // ya que no hay una busqueda formal previa que correlacionar.
-  | { readonly type: "report_rescatado"; readonly personId: string };
+  | { readonly type: "report_rescatado"; readonly personId: string }
+  // Slice 2 de mascotas ("lo encontré" de mascota): quien ENCONTRO una mascota se
+  // conecta con su DUENO de forma AUTOMATICA (consentimiento bilateral + relay, sin
+  // telefono). El adaptador anade su canal; el backend abre la sesion, pre-acepta al
+  // finder y notifica SOLO al dueno con un codigo (sin PII). Espeja request_reunion de
+  // personas, pero por MASCOTA (petId) y SIN cola de operador ni gate de menor.
+  | { readonly type: "connect_found_pet"; readonly petId: string };
 
 // ── Effect result (re-inyectado por el adaptador) ────────────────────────────
 
@@ -224,6 +230,20 @@ export type ReportRescatadoResult =
   // que la copy no debe insinuar un reintento enganoso.
   | { readonly type: "report_rescatado"; readonly status: "unavailable" };
 
+/**
+ * Resultado de `connect_found_pet` (Slice 2 de mascotas). Espeja `RequestReunionResult`
+ * de personas pero SIN el estado 'minor' (las mascotas no tienen edad ni refuerzo en
+ * `minors`) y CON 'unavailable' (no hay a quien conectar: mascota sin dueno, dueno sin
+ * canal, o el finder es el propio dueno). Sin dato de contacto (guardrail #1):
+ *   - 'requested'   : se abrio la conexion y se aviso al dueno; se espera su respuesta.
+ *   - 'unavailable' : no se pudo contactar al dueno. Copy honesta, sin promesa de reintento.
+ *   - 'failed'      : no se pudo iniciar (fallo transitorio). Mensaje generico.
+ */
+export type ConnectFoundPetResult =
+  | { readonly type: "connect_found_pet"; readonly status: "requested" }
+  | { readonly type: "connect_found_pet"; readonly status: "unavailable" }
+  | { readonly type: "connect_found_pet"; readonly status: "failed" };
+
 /** Union de todos los resultados que el adaptador puede re-inyectar. */
 export type EffectResult =
   | CreatePersonResult
@@ -238,7 +258,8 @@ export type EffectResult =
   | ListMyPetsResult
   | ListZonesResult
   | ListNeedsResult
-  | ReportRescatadoResult;
+  | ReportRescatadoResult
+  | ConnectFoundPetResult;
 
 // ── Input ────────────────────────────────────────────────────────────────────
 
@@ -366,10 +387,28 @@ export type ConversationState =
       /** En 'confirm_found'/'reporting': la persona elegida (id + nombre para el eco). */
       readonly chosen?: { readonly id: string; readonly nombre: string };
     }
+  // Buscar mascota. Por DEFECTO (intent ausente) es la busqueda publica: query ->
+  // searching -> muestra resultados -> idle. Con intent 'found' (Slice 2, "lo encontré"
+  // de mascota) sigue tras los resultados: elige la mascota ('choosing') y emite la
+  // conexion con el dueno ('requesting'). NO hay gate de menor (las mascotas no lo
+  // tienen); el nombre de una mascota es OPCIONAL (puede no tener).
   | {
       readonly flow: "search_pets";
-      readonly step: "query" | "searching";
+      readonly step: "query" | "searching" | "choosing" | "requesting";
       readonly query?: string;
+      /**
+       * Quien busca respecto a la mascota. Ausente => busqueda publica normal (DEFAULT,
+       * comportamiento intacto). 'found' => quien la ENCONTRO y quiere conectar con el
+       * dueno. Solo hay 'found' (no hay 'reunion' de mascota): el dueno usa otro flujo.
+       */
+      readonly intent?: "found";
+      /**
+       * En 'choosing' con intent 'found': candidatos {id, nombre?} en orden de lista. El
+       * nombre es OPCIONAL (una mascota puede no tener). El finder elige por su numero.
+       */
+      readonly foundCandidates?: readonly { readonly id: string; readonly nombre?: string }[];
+      /** En 'requesting': la mascota elegida (id + nombre opcional para la copy). */
+      readonly chosen?: { readonly id: string; readonly nombre?: string };
     }
   // Borrado (derecho al olvido): al entrar se listan los registros del DUENO
   // ('loading'); con la lista, elige uno por su numero ('choosing'); confirma
