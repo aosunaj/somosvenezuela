@@ -1,26 +1,36 @@
-import type { ConsentRepo, NotificationRepo, PersonRepo, SearchRepo } from "db";
+import type {
+  ChannelLinkRepo,
+  ConsentRepo,
+  MatchRepo,
+  NotificationRepo,
+  PersonRepo,
+  SecureDeleteRepo,
+  SearchRepo,
+} from "db";
 
-// Servicio de reporte de persona rescatada (Slice D).
+// Servicio de reporte de persona rescatada — rama ENCONTRADOR ("encontre a esta
+// persona", Fase D). Espeja el Model B de MASCOTAS (services/pet-reunion.ts
+// connectFoundPet): conecta a quien ENCONTRO a una persona registrada (el buscador/
+// finder) con QUIEN LA REGISTRO (el registrante/dueno) de forma AUTOMATICA y sin
+// telefono. Antes este flujo moria en operator_queue (nunca se pasaba el canal del
+// dueno); ahora resuelve al dueno desde la persona y auto-conecta cuando es seguro.
 //
-// Flujo principal:
-//   1. Guard de menores: si el registrante es menor (isMinorById) o la busqueda
-//      fue de menor (isMinorByContactId), → human_review. Sin notificacion directa.
-//   2. Guard de fallecida: si registrantEstado='fallecida' → human_review.
-//   3. Guard de registrante no localizable: sin registrantChannelId → operator_queue.
-//   4. Guard de carrera con consent pendiente: si existingConsentId → consent_pending
-//      (no abre otro consent_session).
-//   5. Flujo normal: abre consent_session (Slice C reutilizado), notifica al
-//      REGISTRANTE (quien tiene el registro) solicitando confirmacion del reencuentro.
-//      El buscador activo NO recibe notificacion directa del rescatado — eso lo
-//      gestiona el operador o el flujo de consent.
-//      Devuelve outcome='queued'.
+// GATES OBLIGATORIOS (van a human_review, NUNCA auto-conectan):
+//   1. Registrante (persona encontrada) MENOR (isMinorById, conservador).
+//   2. Buscador (finder) MENOR, o su contact_id NO se resuelve (fail-closed).
+//   3. Registrante con estado 'fallecida' (una muerte solo llega aqui verificada —
+//      rules.ts assertEstadoASalvoValido / esFallecidaValida; aun asi, jamas auto).
+// Fuera de esos gates: se AUTO-CONECTA por consentimiento bilateral + relay.
 //
-// GUARDRAIL #4: a_salvo NUNCA se fija automaticamente. El servicio solo encola.
-//   assertEstadoASalvoValido es el gate de dominio; si alguien intentara usarlo
-//   incorrectamente, lanzaria GuardrailError. Este servicio NUNCA llama a setEstado.
+// El consentimiento explicito del dueno (/aceptar) + el relay SIN telefono ES la
+// puerta humana. NO hay gate de pregunta de verificacion ni de umbral de score aqui:
+// el finder identifico a la persona y el dueno confirma en persona.
 //
-// PRIVACIDAD (guardrail #1): ningun mensaje expone PII (telefono, chat_id real).
-//   channel_id son UUIDs internos. Los mensajes son genericos y seguros.
+// GUARDRAIL #4: a_salvo NUNCA se fija automaticamente. Este servicio SOLO abre consent
+//   y notifica; jamas llama a setEstado. assertEstadoASalvoValido (packages/core) es el
+//   gate de dominio para cualquier setter externo.
+// PRIVACIDAD (guardrail #1): ningun payload contiene PII (telefono, chat_id real).
+//   channel_id son UUIDs internos; al dueno solo le llega el consent_id (codigo).
 
 export type RescatadoOutcome =
   | "queued"
@@ -30,101 +40,72 @@ export type RescatadoOutcome =
 
 export interface RescatadoResult {
   readonly outcome: RescatadoOutcome;
-  /** Presente solo cuando outcome='queued': ID de la consent_session abierta. */
+  /** Presente cuando outcome='queued': ID de la consent_session abierta (o reusada). */
   readonly consentSessionId?: string;
 }
 
 /** Datos necesarios para reportar un rescatado. */
 export interface RescatadoInput {
-  /** ID de la persona registrada (el que fue encontrado). */
+  /** ID de la persona registrada (quien fue encontrada; el registrante/dueno). */
   readonly personId: string;
-  /**
-   * ID de la busqueda activa (referencia de reunion para openConsentSession).
-   * Opcional: el reporte desde el bot no porta searchId. Sin searchId el flujo
-   * normal (queued) no puede abrir consent_session → operator_queue.
-   */
-  readonly searchId?: string;
-  /**
-   * Canal interno del registrante (quien tiene el registro de la persona).
-   * Puede ser undefined si el registrante no es localizable.
-   */
-  readonly registrantChannelId?: string;
-  /** Canal interno del buscador activo (quien reporta el rescatado). */
+  /** Canal interno del buscador/finder (quien reporta el rescatado). */
   readonly searcherChannelId: string;
   /**
-   * Contact-id real del buscador activo (no el channel UUID).
-   *
-   * FIX (PR 6, judgment-r3): el chequeo isMinorByContactId DEBE recibir el
-   * contact_id real del buscador, no el searcherChannelId (un channel UUID no es
-   * un contact_id — usar el canal como proxy era un bug de seguridad silencioso).
-   *
-   * FIX (A1, judgment-r3): si es undefined, el servicio NO omite el chequeo: aplica
-   * el branch conservador (design R2-4(c) paso 2: buscador_contact_id no resuelto a
-   * adulto positivo → human_review). El caller (la ruta) debe intentar resolver el
-   * contact_id real del buscador desde su canal; si no lo logra, el servicio gatea
-   * a human_review en vez de dejar pasar a queued.
+   * Contact-id real del buscador/finder (no el channel UUID). El gate de menores del
+   * lado buscador (isMinorByContactId) DEBE recibir el contact_id real. Si es undefined,
+   * el servicio NO omite el chequeo: aplica el branch conservador (buscador no resuelto a
+   * adulto positivo → human_review). Tambien se usa como guarda de auto-conexion (finder
+   * == dueno).
    */
   readonly searcherContactId?: string;
   /**
-   * Estado actual del registrante (persona o mascota encontrada).
-   * Si es 'fallecida', va a revision humana.
+   * Estado actual del registrante, si el caller lo conoce. Si es 'fallecida', va a
+   * revision humana (nunca auto-conecta).
    */
   readonly registrantEstado?: string;
-  /**
-   * Si ya existe una consent_session abierta para este match, se pasa aqui
-   * para evitar abrir una segunda (guard de carrera).
-   */
-  readonly existingConsentId?: string;
 }
 
-/** Dependencias inyectadas al servicio. */
+/** Dependencias inyectadas al servicio (subconjunto minimo de cada repo). */
 export interface RescatadoDeps {
   readonly personRepo: Pick<PersonRepo, "isMinorById">;
   readonly searchRepo: Pick<SearchRepo, "isMinorByContactId">;
+  readonly secureDeleteRepo: Pick<SecureDeleteRepo, "getPersonContactId">;
+  readonly channelLinkRepo: Pick<ChannelLinkRepo, "findChannelIdByContact">;
+  readonly matchRepo: Pick<MatchRepo, "create">;
   readonly consentRepo: Pick<
     ConsentRepo,
-    | "openConsentSession"
-    | "acceptConsent"
-    | "closeRelaysAndDeleteContact"
-    | "anonymizeAuditContact"
+    "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
   >;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
 
 /**
- * Procesa el reporte de una persona rescatada (encontrada).
+ * Procesa el reporte de una persona rescatada (encontrada) por el lado ENCONTRADOR.
  *
- * Nunca modifica el estado de la persona. Solo encola y notifica.
- * assertEstadoASalvoValido es el guardrail de dominio para cualquier setter
- * externo que intente fijar a_salvo sin confirmacion humana.
+ * Nunca modifica el estado de la persona (guardrail #4). Aplica los gates obligatorios
+ * y, si el caso es seguro, abre una consent_session, PRE-ACEPTA al finder y notifica SOLO
+ * al dueno con un codigo (sin PII). Devuelve:
+ *   - 'queued'        : consent abierto (o ya pendiente) y dueno notificado; se espera su /aceptar.
+ *   - 'human_review'  : gate de menor (registrante o buscador) o fallecida.
+ *   - 'operator_queue': dueno no localizable o auto-conexion consigo mismo.
+ *
+ * Un fallo transitorio (red/BD) tras abrir el consent EXPIRA la sesion huerfana y
+ * propaga; el adaptador (bot) lo traduce a un mensaje de "reintenta", nunca crashea al
+ * usuario.
  */
 export async function reportRescatado(
   deps: RescatadoDeps,
   input: RescatadoInput,
 ): Promise<RescatadoResult> {
-  // ── Guard: menores (bidireccional) ─────────────────────────────────────────
-  // ORDEN (M1, judgment-r3): el gate de menores va ANTES que el de fallecida, para
-  // ser consistente con route-match.ts (minor antes que fallecida). Mismo outcome
-  // humano, pero la razon prioritaria correcta es la proteccion de menores.
-
-  // isMinorById del registrante
+  // ── Gate 1: registrante MENOR (guardrail #2 antitrata). Va PRIMERO. ──────────
   const registrantIsMinor = await deps.personRepo.isMinorById(input.personId);
   if (registrantIsMinor) {
     return { outcome: "human_review" };
   }
 
-  // Gate de menores del lado BUSCADOR (conservative: no PII, solo flags).
-  //
-  // FIX (PR 6, judgment-r3): usa searcherContactId real, NO searcherChannelId.
-  // Un channel UUID no es un contact_id: usar el canal como proxy era incorrecto.
-  //
-  // FIX (A1, judgment-r3 item / route-match R2-4(c) paso 2): si NO se puede
-  // resolver el lado buscador a un ADULTO positivo, el resultado es human_review
-  // (NO se sigue a queued). Es decir:
-  //   - searcherContactId ausente              → human_review (conservador)
-  //   - searcherContactId presente pero menor  → human_review
-  // Solo un adulto positivo resuelto continua. Antes, con searcherContactId
-  // ausente el chequeo se OMITIA y seguia a queued: un agujero en el guardrail.
+  // ── Gate 2: buscador MENOR / contact_id no resuelto (fail-closed). ───────────
+  // Un channel UUID no es un contact_id: el chequeo usa searcherContactId real. Si no
+  // se resuelve a un ADULTO positivo, NO se sigue a auto-conexion.
   if (input.searcherContactId === undefined) {
     return { outcome: "human_review" };
   }
@@ -133,58 +114,81 @@ export async function reportRescatado(
     return { outcome: "human_review" };
   }
 
-  // ── Guard: registrantEstado fallecida ──────────────────────────────────────
+  // ── Gate 3: registrante fallecida (nunca auto-conecta). ──────────────────────
   if (input.registrantEstado === "fallecida") {
     return { outcome: "human_review" };
   }
 
-  // ── Guard: registrante no localizable ──────────────────────────────────────
-  if (!input.registrantChannelId) {
-    return { outcome: "operator_queue" };
+  // ── Resolver al DUENO (registrante) desde la persona. ────────────────────────
+  // Contacto dueno de la persona. Sin contacto no hay a quien conectar.
+  const ownerContactId = await deps.secureDeleteRepo.getPersonContactId(input.personId);
+  if (ownerContactId === null) return { outcome: "operator_queue" };
+
+  // Canal preferente (opt_in) del dueno. Sin canal no se le puede notificar.
+  const ownerChannelId = await deps.channelLinkRepo.findChannelIdByContact(ownerContactId);
+  if (ownerChannelId === null) return { outcome: "operator_queue" };
+
+  // Guarda de auto-conexion: si el finder ES el dueno, no hay nada que conectar. No es un
+  // gate de seguridad (a diferencia de menor/fallecida) sino una condicion operativa de
+  // "no se puede auto-conectar" → operator_queue, coherente con dueno no localizable.
+  if (input.searcherContactId === ownerContactId) return { outcome: "operator_queue" };
+
+  // ── Idempotencia / anti-spam ─────────────────────────────────────────────────
+  // Si ya hay una consent_session PENDIENTE entre este finder y este dueno, NO abrimos
+  // otra ni volvemos a notificar. La sesion existente sigue su curso; devolvemos 'queued'.
+  const existing = await deps.consentRepo.findPendingBetween(
+    input.searcherChannelId,
+    ownerChannelId,
+  );
+  if (existing !== null) {
+    return { outcome: "queued", consentSessionId: existing.consentId };
   }
 
-  // ── Guard: consent_session existente (race condition) ─────────────────────
-  if (input.existingConsentId) {
-    return { outcome: "consent_pending" };
-  }
-
-  // ── Guard: sin searchId no hay referencia de reunion para abrir consent ─────
-  // El flujo normal usa searchId como matchId de la consent_session. Si el caller
-  // (p. ej. el bot) no lo aporta, no se puede abrir consent de forma segura → un
-  // operador debe gestionarlo.
-  if (!input.searchId) {
-    return { outcome: "operator_queue" };
-  }
-
-  // ── Flujo normal: abrir consent_session y notificar al registrante ─────────
-  //
-  // GUARDRAIL #4: a_salvo NUNCA se fija aqui. Este servicio SOLO encola.
-  // assertEstadoASalvoValido (en packages/core/src/rules.ts) es el gate de dominio
-  // para cualquier setter externo que intente fijar a_salvo sin confirmacion humana.
-
-  const consentSessionId = await deps.consentRepo.openConsentSession({
-    matchId: input.searchId, // searchId actua como referencia de reunion en este contexto
-    searcherChannelId: input.searcherChannelId,
-    registrantChannelId: input.registrantChannelId,
+  // ── Match de la conexion: person_id set, search_id null (sin busqueda formal). ──
+  // search_id null lo mantiene FUERA de la cola de revision del operador (gap 7): su
+  // unica puerta es el consentimiento bilateral, no un humano en la cola.
+  const match = await deps.matchRepo.create({
+    person_id: input.personId,
+    search_id: null,
+    score: 1,
+    metodo: "exacto",
   });
 
-  // Notificar al REGISTRANTE (quien tiene el registro) — no al buscador activo.
-  // El mensaje es seguro: no expone PII del buscador ni del rescatado.
-  // El consent_session_id permite al registrante confirmar o declinar via /aceptar.
-  const registrantMsg = [
-    "Hay un reporte de que la persona que registraste podria haber sido encontrada.",
-    "Para confirmar el reencuentro, respondi /aceptar.",
-    "Si no corresponde, respondi /rechazar.",
-    `Codigo de consulta: ${consentSessionId}`,
-  ].join("\n");
+  // ── Abrir la sesion de consentimiento bilateral (finder=searcher, dueno=registrante). ──
+  const consentId = await deps.consentRepo.openConsentSession({
+    matchId: match.id,
+    searcherChannelId: input.searcherChannelId,
+    registrantChannelId: ownerChannelId,
+  });
 
-  // Notificacion best-effort — no bloquea si falla
-  await deps.notificationRepo.create({
-    channel_id: input.registrantChannelId,
-    tipo: "info",
-    prioridad: "alta",
-    payload: { mensaje: registrantMsg },
-  }).catch(() => undefined);
+  // Pre-aceptar al finder y notificar al dueno. Si algo falla DESPUES de abrir el consent,
+  // la sesion quedaria PENDIENTE y huerfana: el anti-spam (findPendingBetween) suprimiria
+  // para siempre el aviso al dueno en los reintentos. Por eso, ante un fallo aqui,
+  // EXPIRAMOS la sesion (best-effort) para que el proximo intento arranque limpio.
+  try {
+    // PRE-ACEPTAR al finder: su consentimiento es SINCRONO (esta en conversacion). Asi
+    // solo el DUENO debera /aceptar para completar el doble si.
+    await deps.consentRepo.acceptConsent(consentId, "searcher");
 
-  return { outcome: "queued", consentSessionId };
+    // Notificar SOLO al dueno, con el codigo de consulta y SIN PII (guardrail #1).
+    const ownerMsg = [
+      "Hay un reporte de que la persona que registraste podria haber sido encontrada.",
+      "Para confirmar el reencuentro, respondi /aceptar.",
+      "Si no corresponde, respondi /rechazar.",
+      `Codigo de consulta: ${consentId}`,
+    ].join("\n");
+
+    await deps.notificationRepo.create({
+      channel_id: ownerChannelId,
+      tipo: "info",
+      prioridad: "alta",
+      payload: { mensaje: ownerMsg },
+    });
+  } catch (err) {
+    // Sesion huerfana: expirarla para no bloquear futuros reintentos (best-effort).
+    await deps.consentRepo.markConsentExpired(consentId).catch(() => undefined);
+    throw err;
+  }
+
+  return { outcome: "queued", consentSessionId: consentId };
 }

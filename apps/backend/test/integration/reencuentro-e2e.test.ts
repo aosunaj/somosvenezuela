@@ -179,36 +179,50 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
     const searchRepo: Pick<SearchRepo, "isMinorByContactId"> = {
       isMinorByContactId: vi.fn().mockResolvedValue(false),
     };
+    // El dueno (registrante) se resuelve desde la persona: contacto distinto del buscador
+    // (para no disparar la guarda de auto-conexion consigo mismo) y su canal preferente.
+    const S_OWNER_CONTACT = "ct000002-0000-4000-8000-000000000002";
+    const secureDeleteRepo = {
+      getPersonContactId: vi.fn().mockResolvedValue(S_OWNER_CONTACT),
+    };
+    const channelLinkRepo = {
+      findChannelIdByContact: vi.fn().mockResolvedValue(S_REGISTRANT_CHAN),
+    };
+    const matchRepo = {
+      create: vi.fn().mockResolvedValue({ id: "m0000001-0000-4000-8000-000000000001" }),
+    };
     const consentRepo: Pick<
       ConsentRepo,
-      "openConsentSession" | "acceptConsent" | "closeRelaysAndDeleteContact" | "anonymizeAuditContact"
+      "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
     > = {
       openConsentSession: vi.fn().mockResolvedValue(S_CONSENT_ID),
-      acceptConsent: vi.fn(),
-      closeRelaysAndDeleteContact: vi.fn(),
-      anonymizeAuditContact: vi.fn(),
+      acceptConsent: vi.fn().mockResolvedValue("accepted_one"),
+      findPendingBetween: vi.fn().mockResolvedValue(null),
+      markConsentExpired: vi.fn().mockResolvedValue(undefined),
     };
 
     const result = await reportRescatado(
       {
         personRepo,
         searchRepo,
+        secureDeleteRepo,
+        channelLinkRepo,
+        matchRepo,
         consentRepo,
         notificationRepo,
       },
       {
         personId: S_PERSON_ID,
-        searchId: S_SEARCH_ID,
-        registrantChannelId: S_REGISTRANT_CHAN,
         searcherChannelId: S_SEARCHER_CHAN,
         searcherContactId: S_SEARCHER_CONTACT,
       },
     );
 
-    // GUARDRAIL #4: sin auto a_salvo — solo encola para confirmacion humana
+    // GUARDRAIL #4: sin auto a_salvo — solo abre consent + notifica al dueno.
     expect(result.outcome).toBe("queued");
-    // El registrante debe ser notificado para confirmar
+    // El dueno (registrante) debe ser notificado para confirmar; se pre-acepta al finder.
     expect(notifCalls.length).toBeGreaterThan(0);
+    expect(consentRepo.acceptConsent).toHaveBeenCalledWith(S_CONSENT_ID, "searcher");
   });
 
   it("reportRescatado → human_review si el buscador es menor (guardrail #2)", async () => {
@@ -225,20 +239,22 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
     };
     const consentRepo: Pick<
       ConsentRepo,
-      "openConsentSession" | "acceptConsent" | "closeRelaysAndDeleteContact" | "anonymizeAuditContact"
+      "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
     > = {
       openConsentSession: vi.fn(),
       acceptConsent: vi.fn(),
-      closeRelaysAndDeleteContact: vi.fn(),
-      anonymizeAuditContact: vi.fn(),
+      findPendingBetween: vi.fn().mockResolvedValue(null),
+      markConsentExpired: vi.fn().mockResolvedValue(undefined),
     };
+    // El gate de menor del buscador corta ANTES de tocar estos repos; stubs para la forma.
+    const secureDeleteRepo = { getPersonContactId: vi.fn().mockResolvedValue(null) };
+    const channelLinkRepo = { findChannelIdByContact: vi.fn().mockResolvedValue(null) };
+    const matchRepo = { create: vi.fn() };
 
     const result = await reportRescatado(
-      { personRepo, searchRepo, consentRepo, notificationRepo },
+      { personRepo, searchRepo, secureDeleteRepo, channelLinkRepo, matchRepo, consentRepo, notificationRepo },
       {
         personId: S_PERSON_ID,
-        searchId: S_SEARCH_ID,
-        registrantChannelId: S_REGISTRANT_CHAN,
         searcherChannelId: S_SEARCHER_CHAN,
         searcherContactId: S_SEARCHER_CONTACT,
       },

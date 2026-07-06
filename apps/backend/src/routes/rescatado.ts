@@ -26,21 +26,15 @@ const bodySchema = z
   .object({
     /** UUID de la persona registrada (quien fue encontrada). */
     personId: z.string().uuid(),
-    /** Identidad de canal del buscador activo (quien reporta el rescatado). */
+    /** Identidad de canal del buscador/finder (quien reporta el rescatado). */
     channel: z
       .object({
         plataforma: plataformaCanalSchema,
         chatId: z.string().trim().min(1),
       })
       .strict(),
-    /** UUID de la busqueda activa que genero el reencuentro (si se conoce). */
-    searchId: z.string().uuid().optional(),
-    /** Canal interno del registrante (quien tiene el registro). */
-    registrantChannelId: z.string().uuid().optional(),
-    /** Estado actual del registrante, si se conoce. */
+    /** Estado actual del registrante, si se conoce (gate de fallecida). */
     registrantEstado: z.string().optional(),
-    /** ID de consent_session existente para este match (guard de carrera). */
-    existingConsentId: z.string().uuid().optional(),
   })
   .strict();
 
@@ -62,10 +56,14 @@ const errorResponseSchema = z.object({ error: z.string(), message: z.string() })
 
 /** Dependencias de la ruta: el servicio + el resolvedor de canal (by-channel). */
 export interface RescatadoRouteDeps extends RescatadoDeps {
-  /** Resuelve (plataforma, chatId) → channel_id y contact_id del buscador. */
+  /**
+   * Resuelve (plataforma, chatId) → channel_id y contact_id del buscador/finder, y el
+   * canal del dueno por contacto (findChannelIdByContact, usado por el servicio para la
+   * auto-conexion). Superconjunto de lo que pide RescatadoDeps.channelLinkRepo.
+   */
   readonly channelLinkRepo: Pick<
     ChannelLinkRepo,
-    "findChannelIdByChannel" | "findContactByChannel"
+    "findChannelIdByChannel" | "findContactByChannel" | "findChannelIdByContact"
   >;
   /**
    * Secreto compartido bot<->backend (Modelo B). FAIL-CLOSED cuando esta presente:
@@ -96,17 +94,10 @@ export function registerRescatadoRoutes(
         return reply.code(401).send(apiError("unauthorized", "Secreto de bot invalido."));
       }
 
-      const {
-        personId,
-        channel,
-        searchId,
-        registrantChannelId,
-        registrantEstado,
-        existingConsentId,
-      } = request.body;
+      const { personId, channel, registrantEstado } = request.body;
 
-      // Resolver el lado buscador desde el canal: channel_id interno (requerido por
-      // el servicio) y contact_id real (para el gate de menores del buscador, A1).
+      // Resolver el lado buscador/finder desde el canal: channel_id interno (requerido por
+      // el servicio) y contact_id real (para el gate de menores del buscador, fail-closed).
       const [searcherChannelId, searcherContactId] = await Promise.all([
         deps.channelLinkRepo.findChannelIdByChannel(channel.plataforma, channel.chatId),
         deps.channelLinkRepo.findContactByChannel(channel.plataforma, channel.chatId),
@@ -123,10 +114,7 @@ export function registerRescatadoRoutes(
         searcherChannelId,
         // Explicitly exclude undefined values to satisfy exactOptionalPropertyTypes
         ...(searcherContactId !== null ? { searcherContactId } : {}),
-        ...(searchId !== undefined ? { searchId } : {}),
-        ...(registrantChannelId !== undefined ? { registrantChannelId } : {}),
         ...(registrantEstado !== undefined ? { registrantEstado } : {}),
-        ...(existingConsentId !== undefined ? { existingConsentId } : {}),
       });
 
       return reply.code(200).send({

@@ -173,11 +173,17 @@ export async function buildApp(
   registerConsentRoutes(app, deps);
   // Relay de mensajes Model B.
   registerRelayRoutes(app, deps);
-  // Reporte de persona rescatada/encontrada (Slice D). La ruta resuelve el lado
-  // buscador (channel_id + contact_id) desde (plataforma, chatId) via channelLinkRepo.
+  // Reporte de persona rescatada/encontrada (Slice D, rama ENCONTRADOR). La ruta resuelve
+  // el lado buscador (channel_id + contact_id) desde (plataforma, chatId) via
+  // channelLinkRepo; el servicio resuelve al DUENO desde la persona (secureDeleteRepo +
+  // channelLinkRepo) y AUTO-CONECTA por consentimiento bilateral + relay (Model B), sin
+  // telefono, cuando el caso es seguro. secureDeleteRepo/matchRepo son la MISMA instancia
+  // que usa la conexion de mascota encontrada (pet-connect-found).
   registerRescatadoRoutes(app, {
     personRepo: deps.personRepo,
     searchRepo: deps.searchRepo,
+    secureDeleteRepo: deps.secureDeleteRepo,
+    matchRepo: deps.matchRepo,
     consentRepo: deps.consentRepo,
     notificationRepo: deps.notificationRepo,
     channelLinkRepo: deps.channelLinkRepo,
