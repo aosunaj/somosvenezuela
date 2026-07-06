@@ -39,7 +39,7 @@ export interface ConnectFoundPetDeps {
   readonly matchRepo: Pick<MatchRepo, "create">;
   readonly consentRepo: Pick<
     ConsentRepo,
-    "openConsentSession" | "acceptConsent" | "findPendingBetween"
+    "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
   >;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
@@ -112,24 +112,35 @@ export async function connectFoundPet(
       registrantChannelId: ownerChannelId,
     });
 
-    // 7) PRE-ACEPTAR al finder: su consentimiento es SINCRONO (esta en conversacion).
-    //    Asi solo el DUENO debera /aceptar para completar el doble si.
-    await deps.consentRepo.acceptConsent(consentId, "searcher");
+    // 7-8) Pre-aceptar al finder y notificar al dueno. Si algo falla DESPUES de abrir el
+    //   consent, la sesion quedaria PENDIENTE y huerfana: el anti-spam (findPendingBetween)
+    //   suprimiria para siempre el aviso al dueno en los reintentos, mientras al finder se le
+    //   dice "requested". Por eso, ante un fallo aqui, EXPIRAMOS la sesion (best-effort) para
+    //   que el proximo intento arranque limpio y vuelva a avisar al dueno.
+    try {
+      // 7) PRE-ACEPTAR al finder: su consentimiento es SINCRONO (esta en conversacion).
+      //    Asi solo el DUENO debera /aceptar para completar el doble si.
+      await deps.consentRepo.acceptConsent(consentId, "searcher");
 
-    // 8) Notificar SOLO al dueno, con el codigo de consulta y SIN PII (guardrail #1).
-    const ownerMsg = [
-      "Alguien encontro una mascota que podria ser la que registraste.",
-      "Si queres conectar con quien la encontro, responde /aceptar.",
-      "Si no corresponde, responde /rechazar.",
-      `Codigo de consulta: ${consentId}`,
-    ].join("\n");
+      // 8) Notificar SOLO al dueno, con el codigo de consulta y SIN PII (guardrail #1).
+      const ownerMsg = [
+        "Alguien encontro una mascota que podria ser la que registraste.",
+        "Si queres conectar con quien la encontro, responde /aceptar.",
+        "Si no corresponde, responde /rechazar.",
+        `Codigo de consulta: ${consentId}`,
+      ].join("\n");
 
-    await deps.notificationRepo.create({
-      channel_id: ownerChannelId,
-      tipo: "info",
-      prioridad: "alta",
-      payload: { mensaje: ownerMsg },
-    });
+      await deps.notificationRepo.create({
+        channel_id: ownerChannelId,
+        tipo: "info",
+        prioridad: "alta",
+        payload: { mensaje: ownerMsg },
+      });
+    } catch (err) {
+      // Sesion huerfana: expirarla para no bloquear futuros reintentos (best-effort).
+      await deps.consentRepo.markConsentExpired(consentId).catch(() => undefined);
+      throw err;
+    }
 
     return { status: "requested" };
   } catch {

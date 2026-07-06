@@ -59,6 +59,7 @@ function makeDeps(overrides: {
         if (overrides.throwOn === "accept") throw new Error("db caido (sintetico)");
         return "accepted_one";
       }),
+      markConsentExpired: vi.fn().mockResolvedValue(undefined),
     },
     notificationRepo: {
       create: vi.fn().mockImplementation(async () => {
@@ -176,11 +177,30 @@ describe("connectFoundPet — fallo (failed)", () => {
     const deps = makeDeps({ throwOn: "match" });
     const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
     expect(result.status).toBe("failed");
+    // Falla ANTES de abrir el consent: no hay sesion huerfana que limpiar.
+    expect(deps.consentRepo.markConsentExpired).not.toHaveBeenCalled();
   });
 
   it("devuelve failed si la notificacion al dueno lanza", async () => {
     const deps = makeDeps({ throwOn: "notify" });
     const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
     expect(result.status).toBe("failed");
+  });
+
+  // Anti-huerfano: si algo falla DESPUES de abrir el consent (accept/notify), la sesion
+  // pendiente quedaria huerfana y el anti-spam (findPendingBetween) suprimiria el aviso al
+  // dueno para siempre. Debemos expirarla para que el reintento vuelva a avisar.
+  it("expira la consent_session huerfana si la notificacion lanza tras abrir el consent", async () => {
+    const deps = makeDeps({ throwOn: "notify" });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("failed");
+    expect(deps.consentRepo.markConsentExpired).toHaveBeenCalledWith(CONSENT_ID);
+  });
+
+  it("expira la consent_session huerfana si el pre-accept del finder lanza", async () => {
+    const deps = makeDeps({ throwOn: "accept" });
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+    expect(result.status).toBe("failed");
+    expect(deps.consentRepo.markConsentExpired).toHaveBeenCalledWith(CONSENT_ID);
   });
 });
