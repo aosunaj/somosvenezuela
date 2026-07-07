@@ -199,8 +199,9 @@ function makeFakeNotificationRepo(calls: Calls): NotificationRepo {
   };
 }
 
-function parte(contactId: string, channelId: string | null, telefono: string | null): ReunionParteContacto {
-  return { contactId, channelId, telefono };
+// FIX 3: ReunionParteContacto ya no lleva telefono (respondReunion ya no lo lee).
+function parte(contactId: string, channelId: string | null): ReunionParteContacto {
+  return { contactId, channelId };
 }
 
 let app: FastifyInstance;
@@ -393,8 +394,8 @@ describe("POST /reunion/consent (LEGADO Model A: telefono ELIMINADO del intercam
       respondResult: {
         outcome: "exchanged",
         matchId: MATCH_ID,
-        buscador: parte(BUSCADOR_CONTACT, BUSCADOR_CHANNEL, TEL_BUSCADOR),
-        registrante: parte(REGISTRANTE_CONTACT, REGISTRANTE_CHANNEL, TEL_REGISTRANTE),
+        buscador: parte(BUSCADOR_CONTACT, BUSCADOR_CHANNEL),
+        registrante: parte(REGISTRANTE_CONTACT, REGISTRANTE_CHANNEL),
       },
     });
     await app.ready();

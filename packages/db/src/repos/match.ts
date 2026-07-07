@@ -120,9 +120,12 @@ export interface MatchConfirmContext {
 // ── Reencuentro: consentimiento bilateral (migrations/0006) ──────────────────
 //
 // El flujo de reencuentro NO comparte contacto hasta que AMBAS partes aceptan. Estos
-// tipos modelan el resultado de cada paso SIN exponer PII de contacto: los telefonos
-// solo aparecen en `ReunionExchange`, que la ruta usa SOLO dentro del intercambio
-// final (doble aceptado) para armar la notificacion punto a punto.
+// tipos modelan el resultado de cada paso SIN exponer PII de contacto.
+//
+// FIX 3 (PII landmine): el intercambio legado Model A YA NO lee ni devuelve telefono en
+// absoluto (el punto que lo hacia viajar, `encolarIntercambio`, fue eliminado de la
+// ruta). `ReunionParteContacto` solo lleva contactId/channelId: aunque la ruta cambie en
+// el futuro y esparza este resultado en un payload/log, no hay telefono que filtrar.
 
 /** Direccion de transporte de una parte: a quien notificar y por que canal. SENSIBLE. */
 export interface ReunionParteContacto {
@@ -130,8 +133,6 @@ export interface ReunionParteContacto {
   contactId: string;
   /** Canal preferente (opt_in) de la parte, si se resuelve. */
   channelId: string | null;
-  /** Telefono en claro de la parte. SENSIBLE: SOLO para el intercambio final. */
-  telefono: string | null;
 }
 
 /**
@@ -162,8 +163,9 @@ export type RequestReunionResult =
  *   - 'not_found' : no hay una solicitud pendiente para ese registrante.
  *   - 'rejected'  : el registrante rechazo; se cierra sin compartir. `buscador` dice
  *                   a quien avisar amablemente (SIN telefono).
- *   - 'exchanged' : AMBOS aceptaron; `exchange` lleva el contacto de cada parte para
- *                   la notificacion punto a punto. UNICO punto donde viaja el telefono.
+ *   - 'exchanged' : AMBOS aceptaron; `exchange` lleva el contacto (contactId/channelId,
+ *                   SIN telefono — FIX 3) de cada parte para la notificacion punto a
+ *                   punto.
  *   - 'accepted_waiting' : el registrante acepto pero (caso anomalo) el buscador ya no
  *                   figura como aceptado; no se intercambia. Defensa en profundidad.
  *   - 'human_review' : el registrante acepto (su "si" QUEDA registrado) pero el estado
@@ -300,8 +302,9 @@ export interface MatchRepo {
    * solicitud PENDIENTE: 'aceptado' o 'rechazado'. Correlaciona por el contacto del
    * registrante (person.contact_id) sobre los matches con consentimiento_registrante=
    * 'solicitado'. Si AMBOS quedan 'aceptado', marca reunion_estado='intercambiado' y
-   * devuelve el contacto de cada parte (con telefono) para la notificacion punto a
-   * punto. Si rechaza, marca 'rechazada' y devuelve a quien avisar (sin telefono).
+   * devuelve el contacto de cada parte (contactId/channelId, SIN telefono — FIX 3) para
+   * la notificacion punto a punto. Si rechaza, marca 'rechazada' y devuelve a quien
+   * avisar (sin telefono).
    */
   respondReunion(input: RespondReunionInput): Promise<ReunionConsentResult>;
   /**
@@ -437,26 +440,14 @@ export function createMatchRepo(client: DbClient): MatchRepo {
     return data?.id ?? null;
   }
 
-  /** Telefono en claro de un contacto, o null. SENSIBLE: solo para el intercambio final. */
-  async function readTelefono(contactId: string): Promise<string | null> {
-    const { data, error } = await client
-      .from("contacts")
-      .select("telefono")
-      .eq("id", contactId)
-      .maybeSingle<{ telefono: string | null }>();
-    if (error) {
-      throw new DbError(`No se pudo leer el contacto del reencuentro: ${error.message}`, error.code);
-    }
-    return data?.telefono ?? null;
-  }
-
-  /** Resuelve la direccion de transporte + telefono de una parte (para el intercambio). */
+  /**
+   * Resuelve la direccion de transporte de una parte (para el intercambio). FIX 3: ya
+   * NO lee telefono (antes via `readTelefono`/`contacts.telefono`): el intercambio legado
+   * solo necesita contactId/channelId para la notificacion segura.
+   */
   async function readParteContacto(contactId: string): Promise<ReunionParteContacto> {
-    const [channelId, telefono] = await Promise.all([
-      preferredChannelId(contactId),
-      readTelefono(contactId),
-    ]);
-    return { contactId, channelId, telefono };
+    const channelId = await preferredChannelId(contactId);
+    return { contactId, channelId };
   }
 
   return {
@@ -798,9 +789,9 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       // 3) ACEPTACION del registrante. Marca su consentimiento de forma ATOMICA e
       //    IDEMPOTENTE: la UPDATE SOLO matchea si el registrante seguia en 'solicitado'.
       //    Dos /conectar concurrentes: solo el PRIMERO afecta una fila; el segundo
-      //    obtiene 0 filas y para aqui (no avanza al intercambio). Asi el telefono se
-      //    entrega UNA sola vez. Reusar la respuesta del primero seria 'exchanged', pero
-      //    como ya se proceso, el segundo no debe re-entregar: devolvemos accepted_waiting.
+      //    obtiene 0 filas y para aqui (no avanza al intercambio). Asi el intercambio se
+      //    completa UNA sola vez. Reusar la respuesta del primero seria 'exchanged', pero
+      //    como ya se proceso, el segundo no debe re-procesar: devolvemos accepted_waiting.
       const { data: accepted, error: accError } = await client
         .from("matches")
         .update({ consentimiento_registrante: "aceptado" })
@@ -832,11 +823,11 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         return { outcome: "human_review", matchId };
       }
 
-      // 5) DOBLE SI: marca 'intercambiado' y resuelve el contacto de cada parte. Este
-      //    es el UNICO punto donde se leen los telefonos para compartirlos punto a punto.
+      // 5) DOBLE SI: marca 'intercambiado' y resuelve el contacto de cada parte (SIN
+      //    telefono — FIX 3) para la notificacion punto a punto.
       //    GUARDA (carrera): la transicion a 'intercambiado' SOLO ocurre desde
       //    'pendiente'. Si otra llamada ya intercambio, .select devuelve vacio y NO
-      //    leemos telefonos ni los entregamos por segunda vez (entrega "exactamente una").
+      //    resolvemos el contacto otra vez (entrega "exactamente una").
       const { data: exchangedRows, error: exError } = await client
         .from("matches")
         .update({ reunion_estado: "intercambiado" })
@@ -848,7 +839,7 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       }
       if (exchangedRows === null || (Array.isArray(exchangedRows) && exchangedRows.length === 0)) {
         // El reencuentro ya no estaba 'pendiente' (otra llamada lo intercambio): NO
-        // leemos ni entregamos contacto otra vez. El telefono se entrego una sola vez.
+        // resolvemos el contacto otra vez. El intercambio se completo una sola vez.
         return { outcome: "accepted_waiting", matchId };
       }
 
@@ -858,7 +849,7 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       const [buscador, registrante] = await Promise.all([
         buscadorContactId !== null
           ? readParteContacto(buscadorContactId)
-          : Promise.resolve<ReunionParteContacto>({ contactId: "", channelId: null, telefono: null }),
+          : Promise.resolve<ReunionParteContacto>({ contactId: "", channelId: null }),
         readParteContacto(registranteContactId),
       ]);
 
