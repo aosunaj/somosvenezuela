@@ -43,8 +43,12 @@ interface MatchState {
 
 /** Modelo en memoria que el fake consulta. Configurable por test. */
 interface Model {
-  /** Persona: edad + contacto del registrante. */
-  person: { edad: number | null; contact_id: string | null } | null;
+  /**
+   * Persona: edad + contacto del registrante + estado (FIX 2: gate de guardrail #3 en
+   * respondReunion). `estado` es opcional para no romper los overrides existentes que
+   * solo prueban edad/contact_id (esos tests no ejercitan el camino de respondReunion).
+   */
+  person: { edad: number | null; contact_id: string | null; estado?: string | null } | null;
   /** ¿La persona tiene fila en `minors`? */
   isMinorRow: boolean;
   /** ¿Existe un match buscador<->persona resoluble? */
@@ -122,13 +126,18 @@ function makeFakeClient(model: Model, capture: Capture): DbClient {
           }
           return { id: MATCH_ID };
         }
-        // respondReunion: select('id, consentimiento_buscador, persons!inner(...)')
-        //   filtrado por consentimiento_registrante='solicitado'. Solo resuelve si el
-        //   estado vivo sigue 'solicitado' (asi una segunda llamada ve null si ya cambio).
+        // respondReunion: select('id, consentimiento_buscador, persons!inner(contact_id,
+        //   estado)') filtrado por consentimiento_registrante='solicitado'. Solo resuelve
+        //   si el estado vivo sigue 'solicitado' (asi una segunda llamada ve null si ya
+        //   cambio). FIX 2: incluye persons.estado (guardrail #3 en el camino ACEPTAR).
         if (selected.includes("persons!inner")) {
           if (!model.matchExists) return null;
           if (model.matchState.consentimiento_registrante !== "solicitado") return null;
-          return { id: MATCH_ID, consentimiento_buscador: model.matchState.consentimiento_buscador };
+          return {
+            id: MATCH_ID,
+            consentimiento_buscador: model.matchState.consentimiento_buscador,
+            persons: { estado: model.person?.estado ?? null },
+          };
         }
         // getById: select('*').eq('id') -> fila completa del estado vivo.
         return model.matchExists ? buildMatchRow(model.matchState) : null;
@@ -206,7 +215,10 @@ function makeFakeClient(model: Model, capture: Capture): DbClient {
 
 function baseModel(overrides: Partial<Model> = {}): Model {
   return {
-    person: { edad: 30, contact_id: REGISTRANTE_CONTACT },
+    // estado 'desaparecida' por defecto: dentro de la allow-list CONNECTABLE_ESTADOS,
+    // asi los tests existentes de respondReunion (que no ejercitan el gate del FIX 2)
+    // siguen alcanzando 'exchanged' sin cambios.
+    person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "desaparecida" },
     isMinorRow: false,
     matchExists: true,
     matchState: {
@@ -470,6 +482,84 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
       (u) => u.values["reunion_estado"] === "intercambiado",
     );
     expect(exchanges).toHaveLength(1);
+  });
+});
+
+// ── FIX 2 (HIGH, guardrail #3): el camino ACEPTAR de respondReunion (legado Model A)
+// debe respetar el estado ACTUAL de la persona antes de declarar el intercambio. Sin
+// este gate, una solicitud 'pendiente' de ANTES de esta conversion completa el doble
+// "si" (y la ruta anuncia "ambas partes aceptaron conectarse") aunque la persona ya
+// este 'fallecida'/'reunida'/'a_salvo' — auto-conectando un caso cerrado sin revision
+// humana. El rechazo NUNCA se gatea por estado: declinar siempre es seguro.
+describe("matchRepo.respondReunion — gate de estado en ACEPTAR (guardrail #3)", () => {
+  it("persona 'fallecida' -> human_review, NO transiciona a intercambiado ni entrega contacto", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "fallecida" },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "aceptado",
+    });
+
+    expect(res.outcome).toBe("human_review");
+    if (res.outcome !== "human_review") throw new Error("unreachable");
+    expect(res.matchId).toBe(MATCH_ID);
+    // El "si" del registrante SI queda registrado (el caso cae a revision humana, no se
+    // pierde), pero JAMAS se declara el intercambio.
+    expect(model.matchState.consentimiento_registrante).toBe("aceptado");
+    expect(model.matchState.reunion_estado).not.toBe("intercambiado");
+    // Nunca se entrega telefono para un caso fallecido.
+    expect(JSON.stringify(res)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
+  });
+
+  it("persona con estado desconocido (null) -> human_review, fail-closed", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: null },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "aceptado",
+    });
+
+    expect(res.outcome).toBe("human_review");
+    expect(model.matchState.reunion_estado).not.toBe("intercambiado");
+  });
+
+  it("persona 'desaparecida' -> sigue llegando a exchanged (sin regresion)", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "desaparecida" },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "aceptado",
+    });
+
+    expect(res.outcome).toBe("exchanged");
+  });
+
+  it("RECHAZO se mantiene seguro sin importar el estado (declinar siempre es seguro)", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "fallecida" },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "rechazado",
+    });
+
+    expect(res.outcome).toBe("rejected");
   });
 });
 
