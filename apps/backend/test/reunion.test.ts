@@ -432,6 +432,28 @@ describe("POST /reunion/consent (LEGADO Model A: telefono ELIMINADO del intercam
     expect(calls.notifications).toHaveLength(0);
   });
 
+  // FIX 2 (guardrail #3): una solicitud legada 'pendiente' cuya persona ya esta
+  // 'fallecida'/reunida/a_salvo jamas debe anunciar el intercambio. respondReunion
+  // devuelve 'human_review' en ese caso: la ruta NO tiene un branch explicito para el
+  // (cae al mismo fallback seguro que 'accepted_waiting'), asi que ni el status ni las
+  // notificaciones anuncian una conexion que nunca ocurrio.
+  it("'human_review' (persona fallecida) -> status seguro (NUNCA 'exchanged') y SIN notificar la conexion", async () => {
+    buildWith({ respondResult: { outcome: "human_review", matchId: MATCH_ID } });
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/consent",
+      payload: { channel: REGISTRANTE_CHANNEL_ID, decision: "aceptado" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).not.toEqual({ status: "exchanged" });
+    expect(calls.notifications).toHaveLength(0);
+    for (const notif of calls.notifications) {
+      const payload = JSON.stringify(notif.payload);
+      expect(payload).not.toContain("aceptaron conectarse");
+    }
+  });
+
   it("'not_found' -> 200 status:not_found, sin notificar", async () => {
     buildWith({ respondResult: { outcome: "not_found" } });
     await app.ready();
