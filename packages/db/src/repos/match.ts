@@ -185,6 +185,34 @@ export type ReunionConsentResult =
 /** Decision del registrante ante la solicitud de reencuentro. */
 export type ReunionDecision = "aceptado" | "rechazado";
 
+/** Entrada de `findReunionCandidate`: el buscador (por contacto) + la persona elegida. */
+export interface FindReunionCandidateInput {
+  /** Contacto del buscador (resuelto desde su canal). SENSIBLE. */
+  buscadorContactId: string;
+  /** Persona candidata elegida por el buscador. */
+  personId: string;
+}
+
+/**
+ * Candidato de reencuentro Model B: el match correlacionado + el gate de menores,
+ * SIN mutar nada (a diferencia de `requestReunion`, que ademas escribe las columnas
+ * Modelo A `consentimiento_*`/`reunion_estado`). Lo usa `reunion-connect.ts` (backend)
+ * para resolver matchId + gate de menores antes de sus PROPIOS gates (estado) y de
+ * abrir una `consent_session` (Model B) — sin dejar un match Modelo A a medio mutar.
+ */
+export interface ReunionCandidate {
+  /** Match existente que une a este buscador con esta persona. */
+  matchId: string;
+  /**
+   * Gate de menores HISTORICO del reencuentro (mismo que `requestReunion`): edad<18 O
+   * fila en `minors`; edad NULL NO bloquea (comportamiento de produccion preservado,
+   * ver `isMinor` mas abajo). NO se endurece aqui.
+   */
+  isMinor: boolean;
+  /** Contacto del registrante (dueno de la persona), o null si la persona no tiene uno. */
+  registrantContactId: string | null;
+}
+
 function rowToMatch(row: MatchRow): Match {
   return {
     id: row.id,
@@ -270,6 +298,16 @@ export interface MatchRepo {
    * punto. Si rechaza, marca 'rechazada' y devuelve a quien avisar (sin telefono).
    */
   respondReunion(input: RespondReunionInput): Promise<ReunionConsentResult>;
+  /**
+   * REENCUENTRO Model B (kill del phone leak). Resuelve, SIN MUTAR nada, el match que
+   * une a este buscador con esta persona candidata (mismo criterio de correlacion que
+   * `requestReunion`) y el gate de menores HISTORICO del reencuentro. A diferencia de
+   * `requestReunion`, esta lectura NO escribe `consentimiento_*`/`reunion_estado`: el
+   * flujo Model B (reunion-connect.ts) abre su propia `consent_session` y no depende de
+   * esas columnas legado. Devuelve null si la persona no existe o no hay match
+   * correlacionado (ambos casos son 'not_found' para el llamador).
+   */
+  findReunionCandidate(input: FindReunionCandidateInput): Promise<ReunionCandidate | null>;
 }
 
 /** Entrada de `requestReunion`: el buscador (por contacto) elige una persona. */
@@ -801,6 +839,42 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       ]);
 
       return { outcome: "exchanged", matchId, buscador, registrante };
+    },
+
+    async findReunionCandidate(
+      input: FindReunionCandidateInput,
+    ): Promise<ReunionCandidate | null> {
+      const { buscadorContactId, personId } = input;
+
+      // 1) Persona + gate de menores HISTORICO (mismo criterio que requestReunion, SIN
+      //    mutar nada). Sin persona no hay candidato.
+      const persona = await readPersonReunion(personId);
+      if (persona === null) return null;
+      const minor = await isMinor(personId, persona.edad);
+
+      // 2) Mismo criterio de correlacion que requestReunion (paso 2): el match cuya
+      //    search pertenece al contacto del buscador. Solo LECTURA: ninguna UPDATE.
+      const { data, error } = await client
+        .from("matches")
+        .select("id, searches!inner(buscador_contact_id)")
+        .eq("person_id", personId)
+        .eq("searches.buscador_contact_id", buscadorContactId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+      if (error) {
+        throw new DbError(
+          `No se pudo resolver el candidato del reencuentro: ${error.message}`,
+          error.code,
+        );
+      }
+      if (data === null) return null;
+
+      return {
+        matchId: data.id,
+        isMinor: minor,
+        registrantContactId: persona.contact_id,
+      };
     },
   };
 }

@@ -461,3 +461,98 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
     expect(exchanges).toHaveLength(1);
   });
 });
+
+// ── findReunionCandidate: resolucion SIN MUTAR (Model B, kill del phone leak) ──
+//
+// Reunion Model B (apps/backend/src/services/reunion-connect.ts) necesita el matchId
+// correlacionado + el gate de menores del reencuentro, pero SIN ninguna escritura sobre
+// matches.consentimiento_*/reunion_estado (esas columnas quedan como legado Modelo A,
+// jamas se vuelven a mutar desde el flujo nuevo). Preserva el gate de menores HISTORICO
+// (edad null NO bloquea) documentado en `isMinor` — no lo endurecemos aqui.
+describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
+  it("persona inexistente -> null", async () => {
+    const repo = createMatchRepo(makeFakeClient(baseModel({ person: null }), emptyCapture()));
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+    expect(res).toBeNull();
+  });
+
+  it("sin match buscador<->persona -> null", async () => {
+    const repo = createMatchRepo(
+      makeFakeClient(baseModel({ matchExists: false }), emptyCapture()),
+    );
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+    expect(res).toBeNull();
+  });
+
+  it("persona menor por EDAD -> isMinor true, sin mutar el match", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({ person: { edad: 15, contact_id: REGISTRANTE_CONTACT } });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toEqual({
+      matchId: MATCH_ID,
+      isMinor: true,
+      registrantContactId: REGISTRANTE_CONTACT,
+    });
+    // NUNCA una UPDATE: es un metodo de solo lectura.
+    expect(capture.updates).toHaveLength(0);
+  });
+
+  it("persona menor por FILA en minors -> isMinor true", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({ isMinorRow: true });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res?.isMinor).toBe(true);
+    expect(capture.updates).toHaveLength(0);
+  });
+
+  it("adulto con match existente -> candidato sin telefono ni mutacion", async () => {
+    const capture = emptyCapture();
+    const model = baseModel();
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toEqual({
+      matchId: MATCH_ID,
+      isMinor: false,
+      registrantContactId: REGISTRANTE_CONTACT,
+    });
+    expect(JSON.stringify(res)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
+    // Solo lectura: cero UPDATE, sin importar el resultado.
+    expect(capture.updates).toHaveLength(0);
+  });
+
+  it("edad NULL no bloquea (comportamiento HISTORICO preservado, no lo endurecemos)", async () => {
+    const model = baseModel({ person: { edad: null, contact_id: REGISTRANTE_CONTACT } });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res?.isMinor).toBe(false);
+  });
+});
