@@ -36,6 +36,7 @@ export type ReunionConnectOutcome =
   | "queued"
   | "minor"
   | "human_review"
+  | "declined_previously"
   | "operator_queue"
   | "not_found";
 
@@ -62,7 +63,11 @@ export interface ReunionConnectDeps {
   readonly channelLinkRepo: Pick<ChannelLinkRepo, "findChannelIdByContact">;
   readonly consentRepo: Pick<
     ConsentRepo,
-    "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
+    | "openConsentSession"
+    | "acceptConsent"
+    | "findPendingBetween"
+    | "findDeclinedBetween"
+    | "markConsentExpired"
   >;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
@@ -78,6 +83,7 @@ export interface ReunionConnectDeps {
  *   - 'minor'           : gate de menores (historico del reencuentro).
  *   - 'human_review'   : estado fuera de la allow-list (fallecida, caso ya resuelto, o
  *                        desconocido/null).
+ *   - 'declined_previously': el registrante ya rechazo a este buscador; no se reabre.
  *   - 'operator_queue'  : registrante no localizable, o auto-conexion consigo mismo.
  *   - 'not_found'       : no hay un match correlacionado entre este buscador y esta
  *                        persona.
@@ -126,6 +132,21 @@ export async function connectReunion(
   );
   if (existing !== null) {
     return { outcome: "queued", consentSessionId: existing.consentId };
+  }
+
+  // ── Protección del "no" bilateral ────────────────────────────────────────────
+  // Si este buscador ya recibió un rechazo firme (state='declined') de este registrante,
+  // NO se reabre la conexión ni se re-notifica. Aquí el hueco es doble: findPendingBetween
+  // solo ve 'pending', Y el guard de findReunionCandidate (match.ts, reunion_estado=
+  // 'inactiva') NO cubre los rechazos Model B (Model B nunca muta reunion_estado). Este
+  // chequeo direccional (searcher→registrant) es la única defensa. El declinante puede
+  // reabrir invirtiendo los roles (esta búsqueda devuelve null en ese sentido).
+  const declined = await deps.consentRepo.findDeclinedBetween(
+    input.buscadorChannelId,
+    registrantChannelId,
+  );
+  if (declined !== null) {
+    return { outcome: "declined_previously" };
   }
 
   // ── Abrir la sesion de consentimiento bilateral (buscador=searcher, registrante). ──

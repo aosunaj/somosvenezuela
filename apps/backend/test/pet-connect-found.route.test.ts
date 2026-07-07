@@ -41,6 +41,8 @@ function makeDeps(opts: { ownerContactId?: string | null } = {}): PetConnectFoun
     consentRepo: {
       // Anti-spam (FIX 4): sin sesion pendiente previa entre finder y dueno.
       findPendingBetween: vi.fn().mockResolvedValue(null),
+      // Protección del "no": sin sesion declinada previa por defecto.
+      findDeclinedBetween: vi.fn().mockResolvedValue(null),
       openConsentSession: vi.fn().mockResolvedValue("d0000000-0000-4000-8000-000000000001"),
       acceptConsent: vi.fn().mockResolvedValue("accepted_one"),
     },

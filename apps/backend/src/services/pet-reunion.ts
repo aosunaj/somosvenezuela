@@ -24,7 +24,11 @@ import type {
 // channel_id son UUIDs internos; el mensaje al dueno lleva solo el consent_id.
 
 /** Estado de la conexion, tal como lo traduce el bot a un mensaje calido. */
-export type ConnectFoundPetStatus = "requested" | "unavailable" | "failed";
+export type ConnectFoundPetStatus =
+  | "requested"
+  | "unavailable"
+  | "declined_previously"
+  | "failed";
 
 /** Identidad de canal de quien ENCONTRO la mascota (el finder). */
 export interface FinderChannel {
@@ -39,7 +43,11 @@ export interface ConnectFoundPetDeps {
   readonly matchRepo: Pick<MatchRepo, "create">;
   readonly consentRepo: Pick<
     ConsentRepo,
-    "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
+    | "openConsentSession"
+    | "acceptConsent"
+    | "findPendingBetween"
+    | "findDeclinedBetween"
+    | "markConsentExpired"
   >;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
@@ -61,10 +69,11 @@ export interface ConnectFoundPetResult {
  * con un codigo de consulta (sin PII). El dueno responde /aceptar o /rechazar.
  *
  * Devuelve:
- *   - 'requested'   : consent abierto y dueno notificado; se espera su respuesta.
- *   - 'unavailable' : no hay a quien avisar (mascota sin dueno, dueno sin canal, o el
- *                     finder es el propio dueno). Copy honesta, sin promesa de reintento.
- *   - 'failed'      : fallo transitorio (red/BD). Nunca propaga la excepcion.
+ *   - 'requested'           : consent abierto y dueno notificado; se espera su respuesta.
+ *   - 'unavailable'         : no hay a quien avisar (mascota sin dueno, dueno sin canal, o el
+ *                             finder es el propio dueno). Copy honesta, sin promesa de reintento.
+ *   - 'declined_previously' : el dueno ya rechazo a este finder; no se reabre ni se notifica.
+ *   - 'failed'              : fallo transitorio (red/BD). Nunca propaga la excepcion.
  */
 export async function connectFoundPet(
   deps: ConnectFoundPetDeps,
@@ -96,6 +105,13 @@ export async function connectFoundPet(
     //     sesion existente sigue su curso; devolvemos 'requested' (ya se solicito).
     const existing = await deps.consentRepo.findPendingBetween(finderChannelId, ownerChannelId);
     if (existing !== null) return { status: "requested" };
+
+    // 4c) PROTECCIÓN DEL "NO" BILATERAL: si este finder ya recibió un rechazo firme
+    //     (state='declined') de este dueño, NO se reabre ni se re-notifica. findPendingBetween
+    //     solo ve 'pending', así que este chequeo direccional (searcher→registrant) cierra el
+    //     hueco. El propio declinante sí puede reabrir invirtiendo los roles (devuelve null).
+    const declined = await deps.consentRepo.findDeclinedBetween(finderChannelId, ownerChannelId);
+    if (declined !== null) return { status: "declined_previously" };
 
     // 5) Match de la conexion: pet_id set, search_id null (sin busqueda ficticia).
     const match = await deps.matchRepo.create({

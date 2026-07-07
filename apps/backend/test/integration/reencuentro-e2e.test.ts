@@ -194,11 +194,16 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
     };
     const consentRepo: Pick<
       ConsentRepo,
-      "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
+      | "openConsentSession"
+      | "acceptConsent"
+      | "findPendingBetween"
+      | "findDeclinedBetween"
+      | "markConsentExpired"
     > = {
       openConsentSession: vi.fn().mockResolvedValue(S_CONSENT_ID),
       acceptConsent: vi.fn().mockResolvedValue("accepted_one"),
       findPendingBetween: vi.fn().mockResolvedValue(null),
+      findDeclinedBetween: vi.fn().mockResolvedValue(null),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
     };
 
@@ -241,11 +246,16 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
     };
     const consentRepo: Pick<
       ConsentRepo,
-      "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
+      | "openConsentSession"
+      | "acceptConsent"
+      | "findPendingBetween"
+      | "findDeclinedBetween"
+      | "markConsentExpired"
     > = {
       openConsentSession: vi.fn(),
       acceptConsent: vi.fn(),
       findPendingBetween: vi.fn().mockResolvedValue(null),
+      findDeclinedBetween: vi.fn().mockResolvedValue(null),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
     };
     // El gate de menor del buscador corta ANTES de tocar estos repos; stubs para la forma.

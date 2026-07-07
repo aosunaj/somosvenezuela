@@ -48,7 +48,11 @@ export interface ReunionDeps {
   /** Consentimiento bilateral + relay (Model B). */
   consentRepo: Pick<
     ConsentRepo,
-    "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
+    | "openConsentSession"
+    | "acceptConsent"
+    | "findPendingBetween"
+    | "findDeclinedBetween"
+    | "markConsentExpired"
   >;
   /** Cola de notificaciones: aviso al registrante / buscador. */
   notificationRepo: Pick<NotificationRepo, "create">;
@@ -166,9 +170,14 @@ export function registerReunionRoutes(app: FastifyInstance, deps: ReunionDeps): 
       if (result.outcome === "human_review") {
         return reply.code(200).send({ status: "human_review" });
       }
-      if (result.outcome === "not_found" || result.outcome === "operator_queue") {
-        // Generico 'failed': no revelamos si el registro existe, si ya esta gestionado,
-        // o por que no se pudo conectar (guardrail #1).
+      if (
+        result.outcome === "not_found" ||
+        result.outcome === "operator_queue" ||
+        result.outcome === "declined_previously"
+      ) {
+        // Generico 'failed': no revelamos si el registro existe, si ya esta gestionado, si
+        // hubo un rechazo previo, o por que no se pudo conectar (guardrail #1: el buscador
+        // NO debe poder inferir la existencia del registro por un status distinto).
         return reply.code(200).send({ status: "failed" });
       }
 

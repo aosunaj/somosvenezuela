@@ -46,7 +46,13 @@ export const rescatadoBodySchema = bodySchema;
 const responseSchema = z
   .object({
     ok: z.literal(true),
-    outcome: z.enum(["queued", "human_review", "consent_pending", "operator_queue"]),
+    outcome: z.enum([
+      "queued",
+      "human_review",
+      "consent_pending",
+      "declined_previously",
+      "operator_queue",
+    ]),
     consentSessionId: z.string().uuid().optional(),
   })
   .strict();

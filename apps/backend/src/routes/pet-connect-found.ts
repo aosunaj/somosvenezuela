@@ -41,7 +41,7 @@ const bodySchema = z
 export const petConnectFoundBodySchema = bodySchema;
 
 const responseSchema = z
-  .object({ status: z.enum(["requested", "unavailable", "failed"]) })
+  .object({ status: z.enum(["requested", "unavailable", "declined_previously", "failed"]) })
   .strict();
 
 const errorResponseSchema = z.object({ error: z.string(), message: z.string() }).strict();

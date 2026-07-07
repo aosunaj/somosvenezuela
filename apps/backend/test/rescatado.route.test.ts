@@ -34,6 +34,7 @@ const BOT_HEADERS = { "x-bot-secret": BOT_SECRET };
 function makeFakeDeps(
   registrantIsMinor = false,
   registrantEstado = "desaparecida",
+  declinedBetween: { consentId: string } | null = null,
 ): RescatadoRouteDeps {
   return {
     botSecret: BOT_SECRET,
@@ -78,6 +79,9 @@ function makeFakeDeps(
     consentRepo: {
       async findPendingBetween(_s, _r) {
         return null;
+      },
+      async findDeclinedBetween(_s, _r) {
+        return declinedBetween;
       },
       async openConsentSession(_input) {
         return SYNTH_CONSENT_ID;
@@ -258,6 +262,30 @@ describe("POST /rescatado — outcome human_review", () => {
     const body = JSON.parse(res.body) as { ok: boolean; outcome: string };
     expect(body.ok).toBe(true);
     expect(body.outcome).toBe("human_review");
+  });
+});
+
+describe("POST /rescatado — outcome declined_previously (protección del 'no')", () => {
+  it("outcome declined_previously se serializa en la respuesta", async () => {
+    // El dueño ya rechazó a este finder (state='declined'); el servicio corta antes de
+    // abrir consent. La ruta debe serializar el outcome honesto (el finder ya fue avisado
+    // del rechazo en su momento; no filtra nada nuevo).
+    await buildApp(makeFakeDeps(false, "desaparecida", { consentId: SYNTH_CONSENT_ID }));
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/rescatado",
+      headers: BOT_HEADERS,
+      payload: {
+        personId: SYNTH_PERSON_ID,
+        channel: { plataforma: "telegram", chatId: "tg-100" },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as { ok: boolean; outcome: string };
+    expect(body.ok).toBe(true);
+    expect(body.outcome).toBe("declined_previously");
   });
 });
 

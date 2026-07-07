@@ -31,6 +31,8 @@ interface Overrides {
   registrantEstado?: string | null;
   registrantChannelId?: string | null;
   pendingBetween?: { consentId: string } | null;
+  /** consent_session DECLINADA previa entre buscador y registrante (protección del "no"). */
+  declinedBetween?: { consentId: string } | null;
   throwOn?: "consent" | "accept" | "notify";
 }
 
@@ -58,6 +60,7 @@ function makeDeps(overrides: Overrides = {}): ReunionConnectDeps {
     },
     consentRepo: {
       findPendingBetween: vi.fn().mockResolvedValue(overrides.pendingBetween ?? null),
+      findDeclinedBetween: vi.fn().mockResolvedValue(overrides.declinedBetween ?? null),
       openConsentSession: vi.fn().mockImplementation(async () => {
         if (overrides.throwOn === "consent") throw new Error("db caido (sintetico)");
         return CONSENT_ID;
@@ -271,6 +274,43 @@ describe("connectReunion — idempotencia (consent pendiente ya abierto)", () =>
 
     expect(result.outcome).toBe("queued");
     expect(result.consentSessionId).toBe(CONSENT_ID);
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+// ── Protección del "no" bilateral (declined previo) ──────────────────────────
+
+describe("connectReunion — protección del 'no' (declined previo entre buscador y registrante)", () => {
+  it("si existe un declined S→R entre buscador y registrante → declined_previously; NO abre consent ni notifica", async () => {
+    const deps = makeDeps({ declinedBetween: { consentId: CONSENT_ID } });
+
+    const result = await connectReunion(deps, makeInput());
+
+    expect(result.outcome).toBe("declined_previously");
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("candidato legado 'inactiva' con declined Model B previo NO reconecta (el guard de match.ts:886 no cubre Model B)", async () => {
+    // findReunionCandidate filtra por reunion_estado='inactiva' (Model A): un reencuentro
+    // Model B nace 'inactiva' y Model B NUNCA muta esa columna, así que un caso ya
+    // DECLINADO en Model B (consent_sessions.state='declined') sigue devolviéndose como
+    // candidato "fresco" — el guard de match.ts:886 NO lo cubre. La única defensa es
+    // findDeclinedBetween: aunque el candidato existe y el estado es conectable, el "no"
+    // previo debe suprimir la reconexión.
+    const deps = makeDeps({
+      candidate: { matchId: MATCH_ID, isMinor: false, registrantContactId: REGISTRANTE_CONTACT_ID },
+      registrantEstado: "desaparecida",
+      declinedBetween: { consentId: CONSENT_ID },
+    });
+
+    const result = await connectReunion(deps, makeInput());
+
+    expect(result.outcome).toBe("declined_previously");
+    // El candidato SÍ se correlacionó (el guard de reunion_estado no lo filtró)...
+    expect(deps.matchRepo.findReunionCandidate).toHaveBeenCalled();
+    // ...pero NO se reconecta: sin consent nuevo, sin re-notificar al registrante.
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
