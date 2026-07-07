@@ -43,17 +43,15 @@ const bodySchema = z
  */
 export const rescatadoBodySchema = bodySchema;
 
+// NOTA (FIX HIGH, cierre de oráculo de correlación cross-record): 'declined_previously'
+// NUNCA se serializa en la respuesta HTTP (ver handler más abajo, que lo enmascara como
+// 'queued'). No forma parte de este enum a propósito, espejando el patrón de
+// routes/reunion.ts (que tampoco expone 'not_found'/'operator_queue'/
+// 'declined_previously' distinguibles al buscador).
 const responseSchema = z
   .object({
     ok: z.literal(true),
-    outcome: z.enum([
-      "queued",
-      "human_review",
-      "consent_pending",
-      "declined_previously",
-      "operator_queue",
-    ]),
-    consentSessionId: z.string().uuid().optional(),
+    outcome: z.enum(["queued", "human_review", "consent_pending", "operator_queue"]),
   })
   .strict();
 
@@ -124,12 +122,21 @@ export function registerRescatadoRoutes(
         ...(searcherContactId !== null ? { searcherContactId } : {}),
       });
 
+      // M1 (privacidad): el consent_id NUNCA se expone al searcher que llama esta ruta;
+      // solo el registrante lo recibe (por notificación interna). El servicio sigue
+      // devolviendo consentSessionId (uso interno/tests); la ruta no lo serializa.
+      //
+      // FIX HIGH (cierre de oráculo de correlación cross-record): 'declined_previously'
+      // se enmascara como 'queued' — INDISTINGUIBLE del camino de éxito normal. Sin
+      // esto, un finder rechazado una vez por un dueño podría reportar OTRO registro
+      // del mismo dueño y, al recibir el mismo outcome distinguible al instante, inferir
+      // que ambos registros pertenecen a la misma familia (fuga antitrata). El servicio
+      // interno sigue devolviendo el outcome real (ver rescatado.service.test.ts).
+      const httpOutcome = result.outcome === "declined_previously" ? "queued" : result.outcome;
+
       return reply.code(200).send({
         ok: true,
-        outcome: result.outcome,
-        ...(result.consentSessionId !== undefined
-          ? { consentSessionId: result.consentSessionId }
-          : {}),
+        outcome: httpOutcome,
       });
     },
   });

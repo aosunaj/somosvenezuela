@@ -40,9 +40,11 @@ const bodySchema = z
  */
 export const petConnectFoundBodySchema = bodySchema;
 
-const responseSchema = z
-  .object({ status: z.enum(["requested", "unavailable", "declined_previously", "failed"]) })
-  .strict();
+// NOTA (FIX HIGH, cierre de oráculo de correlación cross-record): 'declined_previously'
+// NUNCA se serializa en la respuesta HTTP (ver handler más abajo, que lo enmascara como
+// 'requested'). No forma parte de este enum a propósito, espejando el patrón de
+// routes/rescatado.ts.
+const responseSchema = z.object({ status: z.enum(["requested", "unavailable", "failed"]) }).strict();
 
 const errorResponseSchema = z.object({ error: z.string(), message: z.string() }).strict();
 
@@ -88,7 +90,13 @@ export function registerPetConnectFoundRoutes(
         finderChannel: { plataforma: channel.plataforma, chatId: channel.chatId },
       });
 
-      return reply.code(200).send({ status: result.status });
+      // FIX HIGH (cierre de oráculo de correlación cross-record): 'declined_previously'
+      // se enmascara como 'requested' — INDISTINGUIBLE del camino de éxito normal (mismo
+      // problema y misma solución que routes/rescatado.ts). El servicio interno sigue
+      // devolviendo el status real (ver pet-reunion.service.test.ts).
+      const status = result.status === "declined_previously" ? "requested" : result.status;
+
+      return reply.code(200).send({ status });
     },
   });
 }

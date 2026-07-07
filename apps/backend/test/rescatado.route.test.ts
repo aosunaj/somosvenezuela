@@ -161,14 +161,11 @@ describe("POST /rescatado — ruta", () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body) as {
-      ok: boolean;
-      outcome: string;
-      consentSessionId?: string;
-    };
-    expect(body.ok).toBe(true);
-    expect(body.outcome).toBe("queued");
-    expect(body.consentSessionId).toBe(SYNTH_CONSENT_ID);
+    // M1: la ruta NUNCA expone consentSessionId al searcher que llama (invariante:
+    // el consent_id solo llega al registrante, vía notificación interna). El servicio
+    // sigue devolviéndolo (ver rescatado.service.test.ts) para uso interno; la ruta
+    // no lo serializa.
+    expect(res.json()).toEqual({ ok: true, outcome: "queued" });
   });
 
   it("400 si falta personId", async () => {
@@ -265,27 +262,56 @@ describe("POST /rescatado — outcome human_review", () => {
   });
 });
 
-describe("POST /rescatado — outcome declined_previously (protección del 'no')", () => {
-  it("outcome declined_previously se serializa en la respuesta", async () => {
-    // El dueño ya rechazó a este finder (state='declined'); el servicio corta antes de
-    // abrir consent. La ruta debe serializar el outcome honesto (el finder ya fue avisado
-    // del rechazo en su momento; no filtra nada nuevo).
+describe("POST /rescatado — outcome declined_previously (cierre del oráculo de correlación)", () => {
+  // FIX HIGH: findDeclinedBetween bloquea por PAR DE CANALES, no por registro. Un
+  // dueño con varios registros (persona/mascota) resuelve al MISMO ownerChannelId. Si
+  // la ruta serializara 'declined_previously' de forma distinguible, un finder
+  // rechazado una vez por un dueño podría reportar OTRO registro y, al recibir el
+  // mismo outcome distinguible al instante, inferir que ambos registros pertenecen al
+  // mismo dueño/familia — una fuga antitrata. Por eso la RUTA enmascara
+  // 'declined_previously' como 'queued' (el servicio interno lo sigue devolviendo tal
+  // cual; ver rescatado.service.test.ts). El requisito es indistinguibilidad TOTAL:
+  // misma respuesta HTTP byte a byte que el camino de éxito normal.
+
+  const payload = {
+    personId: SYNTH_PERSON_ID,
+    channel: { plataforma: "telegram" as const, chatId: "tg-100" },
+  };
+
+  it("declined_previously se enmascara como 'queued' en la respuesta HTTP", async () => {
     await buildApp(makeFakeDeps(false, "desaparecida", { consentId: SYNTH_CONSENT_ID }));
 
     const res = await app.inject({
       method: "POST",
       url: "/rescatado",
       headers: BOT_HEADERS,
-      payload: {
-        personId: SYNTH_PERSON_ID,
-        channel: { plataforma: "telegram", chatId: "tg-100" },
-      },
+      payload,
     });
 
     expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body) as { ok: boolean; outcome: string };
-    expect(body.ok).toBe(true);
-    expect(body.outcome).toBe("declined_previously");
+    expect(res.json()).toEqual({ ok: true, outcome: "queued" });
+  });
+
+  it("la respuesta de declined_previously es BYTE-IDÉNTICA a la de un queued normal (sin oráculo observable)", async () => {
+    await buildApp(makeFakeDeps(false, "desaparecida", { consentId: SYNTH_CONSENT_ID }));
+    const declinedRes = await app.inject({
+      method: "POST",
+      url: "/rescatado",
+      headers: BOT_HEADERS,
+      payload,
+    });
+    await app.close();
+
+    await buildApp(makeFakeDeps(false, "desaparecida", null));
+    const queuedRes = await app.inject({
+      method: "POST",
+      url: "/rescatado",
+      headers: BOT_HEADERS,
+      payload,
+    });
+
+    expect(declinedRes.statusCode).toBe(queuedRes.statusCode);
+    expect(declinedRes.body).toBe(queuedRes.body);
   });
 });
 
