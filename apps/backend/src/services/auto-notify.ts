@@ -9,6 +9,14 @@ import type { ConsentRepo, NotificationRepo } from "db";
 //
 // Las notificaciones se encolan via NotificationRepo.create (tabla notifications);
 // el poller de cada bot las recoge y las envía.
+//
+// TODO: este flujo es BILATERAL (ambas partes reciben el consent_id y cualquiera de las
+// dos puede /rechazar), a diferencia de rescatado.ts/pet-reunion.ts/reunion-connect.ts
+// (donde el "no" siempre lo emite el registrante). La asunción direccional de
+// findDeclinedBetween(searcherChannelId, registrantChannelId) NO se sostiene aquí, así
+// que este servicio NO está protegido por esa guarda. Hoy no está cableado a ninguna
+// ruta; si se revive, necesita protección propia (p.ej. declined_by explícito en la
+// consent_session, o un chequeo simétrico en ambas direcciones) antes de exponerse.
 
 /** Datos del match necesarios para abrir la sesion de consentimiento. */
 export interface MatchForAutoNotify {

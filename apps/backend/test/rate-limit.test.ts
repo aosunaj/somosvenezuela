@@ -189,6 +189,9 @@ function makeFakeRescatadoDeps(): RescatadoRouteDeps {
       async findPendingBetween() {
         return null;
       },
+      async findDeclinedBetween() {
+        return null;
+      },
       async openConsentSession() {
         return "eeeeeeee-0000-4000-8000-000000000005";
       },

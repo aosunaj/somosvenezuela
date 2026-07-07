@@ -20,10 +20,16 @@ const OWNER_CHANNEL_ID = "e0000000-0000-4000-8000-000000000001";
 const BOT_SECRET = "test-bot-secret";
 const BOT_HEADERS = { "x-bot-secret": BOT_SECRET };
 
-/** Deps de la ruta con spies; `ownerContactId: null` fuerza 'unavailable'. */
-function makeDeps(opts: { ownerContactId?: string | null } = {}): PetConnectFoundRouteDeps {
+/**
+ * Deps de la ruta con spies; `ownerContactId: null` fuerza 'unavailable'.
+ * `declined: true` fuerza `findDeclinedBetween` a devolver una fila (protección del "no").
+ */
+function makeDeps(
+  opts: { ownerContactId?: string | null; declined?: boolean } = {},
+): PetConnectFoundRouteDeps {
   const ownerContactId =
     opts.ownerContactId === undefined ? OWNER_CONTACT_ID : opts.ownerContactId;
+  const declinedBetween = opts.declined === true ? { consentId: "d0000000-0000-4000-8000-0000000000fe" } : null;
   return {
     botSecret: BOT_SECRET,
     channelLinkRepo: {
@@ -41,6 +47,8 @@ function makeDeps(opts: { ownerContactId?: string | null } = {}): PetConnectFoun
     consentRepo: {
       // Anti-spam (FIX 4): sin sesion pendiente previa entre finder y dueno.
       findPendingBetween: vi.fn().mockResolvedValue(null),
+      // Protección del "no": sin sesion declinada previa por defecto.
+      findDeclinedBetween: vi.fn().mockResolvedValue(declinedBetween),
       openConsentSession: vi.fn().mockResolvedValue("d0000000-0000-4000-8000-000000000001"),
       acceptConsent: vi.fn().mockResolvedValue("accepted_one"),
     },
@@ -143,5 +151,53 @@ describe("POST /pets/:id/found-connect — resultado del servicio", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "unavailable" });
+  });
+});
+
+describe("POST /pets/:id/found-connect — outcome declined_previously (cierre del oráculo de correlación)", () => {
+  // FIX HIGH: mismo oráculo que en /rescatado. Un dueño con varios registros (persona +
+  // mascota) resuelve al MISMO ownerChannelId; si esta ruta serializara
+  // 'declined_previously' de forma distinguible, un finder rechazado por un dueño en un
+  // registro podría reportar OTRA mascota del mismo dueño y deducir la relación por el
+  // outcome distinguible. La ruta enmascara 'declined_previously' como 'requested' (el
+  // servicio interno sigue devolviendo el outcome real; ver pet-reunion.service.test.ts).
+
+  const payload = { channel: { plataforma: "telegram" as const, chatId: "tg-finder" } };
+
+  it("declined_previously se enmascara como 'requested' en la respuesta HTTP", async () => {
+    const deps = makeDeps({ declined: true });
+    await buildWith(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/pets/${PET_ID}/found-connect`,
+      headers: BOT_HEADERS,
+      payload,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "requested" });
+    // No se reabre ni se re-notifica al dueño.
+    expect((deps.notificationRepo.create as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("la respuesta de declined_previously es BYTE-IDÉNTICA a la de un requested normal (sin oráculo observable)", async () => {
+    await buildWith(makeDeps({ declined: true }));
+    const declinedRes = await app.inject({
+      method: "POST",
+      url: `/pets/${PET_ID}/found-connect`,
+      headers: BOT_HEADERS,
+      payload,
+    });
+    await app.close();
+
+    await buildWith(makeDeps({ declined: false }));
+    const requestedRes = await app.inject({
+      method: "POST",
+      url: `/pets/${PET_ID}/found-connect`,
+      headers: BOT_HEADERS,
+      payload,
+    });
+
+    expect(declinedRes.statusCode).toBe(requestedRes.statusCode);
+    expect(declinedRes.body).toBe(requestedRes.body);
   });
 });

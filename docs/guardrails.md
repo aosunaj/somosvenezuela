@@ -8,6 +8,7 @@ Reglas de seguridad, privacidad y ética **de obligado cumplimiento**. Tienen pr
 - **RLS** activada en `contacts`, `channels` y campos sensibles. Acceso a sensibles solo desde backend autorizado.
 - **Sin PII real** en código, tests, seeds, fixtures, logs ni prompts a la IA. Datos de prueba sintéticos.
 - **Derecho al borrado**: cualquiera elimina su registro con un mensaje al bot; el borrado arrastra contacto/canales y anonimiza coincidencias.
+- **El "no" se respeta**: una conexión declinada no se re-propone automáticamente por la otra parte; solo el propio declinante puede reabrirla por acción afirmativa propia.
 
 ## 2. Protección de menores (antitrata) — máxima prioridad
 - Edad < 18 (o marca de menor) activa tratamiento reforzado (`minors`).

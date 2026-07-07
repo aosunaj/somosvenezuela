@@ -151,12 +151,17 @@ function makeFakePersonRepo(config: PersonRepoConfig): PersonRepo {
 
 interface ConsentRepoConfig {
   pendingBetween?: { consentId: string } | null;
+  /** consent_session DECLINADA previa entre buscador y registrante (protección del "no"). */
+  declinedBetween?: { consentId: string } | null;
 }
 
 function makeFakeConsentRepo(calls: Calls, config: ConsentRepoConfig = {}): ConsentRepo {
   return {
     async findPendingBetween() {
       return config.pendingBetween ?? null;
+    },
+    async findDeclinedBetween() {
+      return config.declinedBetween ?? null;
     },
     async openConsentSession(input) {
       calls.openConsentSessionArgs.push(input);
@@ -344,6 +349,25 @@ describe("POST /reunion/request (Model B: sin telefono)", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "requested" });
+    expect(calls.openConsentSessionArgs).toHaveLength(0);
+    expect(calls.notifications).toHaveLength(0);
+  });
+
+  it("declined_previously se mapea a 'failed' sin revelar existencia", async () => {
+    // Protección del "no": el registrante ya rechazó a este buscador (state='declined').
+    // Por privacidad la ruta colapsa 'declined_previously' a 'failed' (igual que
+    // not_found/operator_queue): NO revela que el registro existe ni que hubo un rechazo.
+    buildWith({}, {}, { declinedBetween: { consentId: CONSENT_ID } });
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/request",
+      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "failed" });
     expect(calls.openConsentSessionArgs).toHaveLength(0);
     expect(calls.notifications).toHaveLength(0);
   });

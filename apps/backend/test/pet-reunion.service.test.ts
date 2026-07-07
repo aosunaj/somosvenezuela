@@ -25,6 +25,8 @@ function makeDeps(overrides: {
   throwOn?: "match" | "consent" | "accept" | "notify";
   /** consent_session PENDIENTE existente entre finder y dueno (anti-spam FIX 4). */
   pendingBetween?: { consentId: string } | null;
+  /** consent_session DECLINADA previa entre finder y dueno (protección del "no"). */
+  declinedBetween?: { consentId: string } | null;
 } = {}): ConnectFoundPetDeps {
   const ownerContactId =
     overrides.ownerContactId === undefined ? OWNER_CONTACT_ID : overrides.ownerContactId;
@@ -51,6 +53,7 @@ function makeDeps(overrides: {
     consentRepo: {
       // Anti-spam (FIX 4): sin sesion pendiente previa por defecto.
       findPendingBetween: vi.fn().mockResolvedValue(overrides.pendingBetween ?? null),
+      findDeclinedBetween: vi.fn().mockResolvedValue(overrides.declinedBetween ?? null),
       openConsentSession: vi.fn().mockImplementation(async () => {
         if (overrides.throwOn === "consent") throw new Error("db caido (sintetico)");
         return CONSENT_ID;
@@ -169,6 +172,32 @@ describe("connectFoundPet — anti-spam / idempotencia (FIX 4)", () => {
     // Solo la PRIMERA llamada abre sesion, crea match y notifica al dueno.
     expect(deps.notificationRepo.create).toHaveBeenCalledTimes(1);
     expect(deps.matchRepo.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("connectFoundPet — protección del 'no' (declined previo entre finder y dueno)", () => {
+  it("si existe un declined entre finder y dueño → declined_previously; NO abre consent ni re-notifica", async () => {
+    const deps = makeDeps({ declinedBetween: { consentId: CONSENT_ID } });
+
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    expect(result.status).toBe("declined_previously");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("declined ausente → sigue el camino 'requested' normal", async () => {
+    const deps = makeDeps();
+
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    expect(result.status).toBe("requested");
+    expect(deps.consentRepo.findDeclinedBetween).toHaveBeenCalledWith(
+      FINDER_CHANNEL_ID,
+      OWNER_CHANNEL_ID,
+    );
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
   });
 });
 

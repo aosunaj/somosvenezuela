@@ -40,6 +40,7 @@ export type RescatadoOutcome =
   | "queued"
   | "human_review"
   | "consent_pending"
+  | "declined_previously"
   | "operator_queue";
 
 export interface RescatadoResult {
@@ -73,7 +74,11 @@ export interface RescatadoDeps {
   readonly matchRepo: Pick<MatchRepo, "create">;
   readonly consentRepo: Pick<
     ConsentRepo,
-    "openConsentSession" | "acceptConsent" | "findPendingBetween" | "markConsentExpired"
+    | "openConsentSession"
+    | "acceptConsent"
+    | "findPendingBetween"
+    | "findDeclinedBetween"
+    | "markConsentExpired"
   >;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
@@ -84,9 +89,10 @@ export interface RescatadoDeps {
  * Nunca modifica el estado de la persona (guardrail #4). Aplica los gates obligatorios
  * y, si el caso es seguro, abre una consent_session, PRE-ACEPTA al finder y notifica SOLO
  * al dueno con un codigo (sin PII). Devuelve:
- *   - 'queued'        : consent abierto (o ya pendiente) y dueno notificado; se espera su /aceptar.
- *   - 'human_review'  : gate de menor (registrante o buscador) o fallecida.
- *   - 'operator_queue': dueno no localizable o auto-conexion consigo mismo.
+ *   - 'queued'             : consent abierto (o ya pendiente) y dueno notificado; se espera su /aceptar.
+ *   - 'human_review'       : gate de menor (registrante o buscador) o fallecida.
+ *   - 'declined_previously': el dueno ya rechazo a este finder; no se reabre ni se notifica.
+ *   - 'operator_queue'     : dueno no localizable o auto-conexion consigo mismo.
  *
  * Un fallo transitorio (red/BD) tras abrir el consent EXPIRA la sesion huerfana y
  * propaga; el adaptador (bot) lo traduce a un mensaje de "reintenta", nunca crashea al
@@ -147,6 +153,20 @@ export async function reportRescatado(
   );
   if (existing !== null) {
     return { outcome: "queued", consentSessionId: existing.consentId };
+  }
+
+  // ── Protección del "no" bilateral ────────────────────────────────────────────
+  // Si este finder ya recibió un rechazo firme (state='declined') de este dueño, NO se
+  // reabre la conexión ni se vuelve a notificar: al que dijo "no" no se le re-pregunta
+  // por el otro automáticamente. findPendingBetween solo ve 'pending', así que este
+  // chequeo direccional (searcher→registrant) cierra el hueco. El propio declinante sí
+  // puede reabrir por acción afirmativa (invierte los roles y esta búsqueda devuelve null).
+  const declined = await deps.consentRepo.findDeclinedBetween(
+    input.searcherChannelId,
+    ownerChannelId,
+  );
+  if (declined !== null) {
+    return { outcome: "declined_previously" };
   }
 
   // ── Match de la conexion: person_id set, search_id null (sin busqueda formal). ──

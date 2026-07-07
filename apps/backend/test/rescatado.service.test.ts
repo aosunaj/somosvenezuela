@@ -38,6 +38,8 @@ interface Overrides {
   ownerContactId?: string | null;
   ownerChannelId?: string | null;
   pendingBetween?: { consentId: string } | null;
+  /** consent_session DECLINADA previa entre finder y dueno (protección del "no"). */
+  declinedBetween?: { consentId: string } | null;
   throwOn?: "match" | "consent" | "accept" | "notify";
 }
 
@@ -75,6 +77,7 @@ function makeDeps(overrides: Overrides = {}): RescatadoDeps {
     },
     consentRepo: {
       findPendingBetween: vi.fn().mockResolvedValue(overrides.pendingBetween ?? null),
+      findDeclinedBetween: vi.fn().mockResolvedValue(overrides.declinedBetween ?? null),
       openConsentSession: vi.fn().mockImplementation(async () => {
         if (overrides.throwOn === "consent") throw new Error("db caido (sintetico)");
         return CONSENT_ID;
@@ -334,6 +337,78 @@ describe("reportRescatado — idempotencia (consent pendiente ya abierto)", () =
     expect(deps.matchRepo.create).not.toHaveBeenCalled();
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+// ── Protección del "no" bilateral (declined previo) ──────────────────────────
+//
+// Si el finder ya recibió un rechazo firme (state='declined') del mismo dueño, NO se
+// vuelve a abrir consent ni a notificar: al que dijo "no" no se le re-pregunta por el
+// otro automáticamente. findPendingBetween NO ve las sesiones 'declined', así que este
+// chequeo (findDeclinedBetween) cierra el hueco. La fila declinada es siempre
+// searcher→registrant; el declinante puede reabrir invirtiendo los roles.
+
+describe("reportRescatado — protección del 'no' (declined previo entre finder y dueno)", () => {
+  it("si existe un declined S→R entre finder y dueño → declined_previously; NO abre consent, NO crea match, NO notifica al dueño", async () => {
+    const deps = makeDeps({ declinedBetween: { consentId: CONSENT_ID } });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("declined_previously");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("iniciador = ex-registrante que reabre (roles REALMENTE invertidos) → findDeclinedBetween(nuevo par)=null, abre consent normalmente y notifica", async () => {
+    // Modela la direccionalidad REAL de la política del owner ("el que dijo NO puede
+    // reabrir"): existe una fila declined en la dirección ORIGINAL (searcher=FINDER,
+    // registrant=OWNER, el dueño rechazó a este finder). Ahora el EX-REGISTRANTE (OWNER)
+    // es quien INICIA un nuevo reporte: pasa a ser el searcher, y el ex-finder pasa a ser
+    // el registrant/dueño de ESTE reporte (roles invertidos de verdad, no solo de nombre).
+    // El fake findDeclinedBetween respeta el par de argumentos real: solo devuelve la
+    // fila para el orden ORIGINAL (FINDER, OWNER); para el orden invertido (OWNER,
+    // FINDER) devuelve null. Esto demuestra que la protección es direccional: con roles
+    // invertidos, el consent SÍ se abre y SÍ se notifica.
+    const deps = makeDeps({
+      // El "dueño" resuelto para ESTE reporte es el ex-finder (roles invertidos).
+      ownerContactId: FINDER_CONTACT_ID,
+      ownerChannelId: FINDER_CHANNEL_ID,
+    });
+    deps.consentRepo.findDeclinedBetween = vi
+      .fn()
+      .mockImplementation(async (searcherChannelId: string, registrantChannelId: string) => {
+        if (searcherChannelId === FINDER_CHANNEL_ID && registrantChannelId === OWNER_CHANNEL_ID) {
+          return { consentId: CONSENT_ID };
+        }
+        return null;
+      });
+
+    const result = await reportRescatado(
+      deps,
+      makeInput({ searcherChannelId: OWNER_CHANNEL_ID, searcherContactId: OWNER_CONTACT_ID }),
+    );
+
+    expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.findDeclinedBetween).toHaveBeenCalledWith(
+      OWNER_CHANNEL_ID,
+      FINDER_CHANNEL_ID,
+    );
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
+    expect(deps.notificationRepo.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("camino normal con findDeclinedBetween=null sigue abriendo consent", async () => {
+    const deps = makeDeps();
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.findDeclinedBetween).toHaveBeenCalledWith(
+      FINDER_CHANNEL_ID,
+      OWNER_CHANNEL_ID,
+    );
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
   });
 });
 

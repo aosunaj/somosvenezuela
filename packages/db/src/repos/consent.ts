@@ -206,6 +206,30 @@ export interface ConsentRepo {
     searcherChannelId: string,
     registrantChannelId: string,
   ): Promise<PendingConsentRef | null>;
+
+  /**
+   * Busca la consent_session DECLINADA (state='declined', terminal) más reciente entre
+   * un par de canales (searcher = quien inicia, registrant = a quien se notificó).
+   *
+   * Protección del "no" bilateral: si el mismo searcher ya recibió un rechazo firme del
+   * mismo registrant, los flujos de conexión (rescatado/pet/reunion) NO abren otra sesión
+   * ni vuelven a notificar. `findPendingBetween` solo ve las sesiones 'pending', así que
+   * un "no" declinado quedaba invisible al chequeo pre-create; esta búsqueda cierra ese
+   * hueco. Direccional (searcher→registrant): al que dijo "no" no se le re-pregunta, pero
+   * él sí puede reabrir por acción afirmativa propia (invierte los roles).
+   *
+   * SELECT id FROM consent_sessions
+   *   WHERE searcher_channel_id = searcherChannelId
+   *     AND registrant_channel_id = registrantChannelId
+   *     AND state = 'declined'
+   *   ORDER BY created_at DESC LIMIT 1.
+   *
+   * Devuelve null si no hay ninguna. Solo el id; nunca PII.
+   */
+  findDeclinedBetween(
+    searcherChannelId: string,
+    registrantChannelId: string,
+  ): Promise<PendingConsentRef | null>;
 }
 
 // ── Implementación ──────────────────────────────────────────────────────────
@@ -442,6 +466,38 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
 
       if (error) {
         throw new DbError(`findPendingBetween falló: ${error.message}`, error.code);
+      }
+      if (!data) return null;
+
+      return { consentId: data.id };
+    },
+
+    async findDeclinedBetween(
+      searcherChannelId: string,
+      registrantChannelId: string,
+    ): Promise<PendingConsentRef | null> {
+      // SELECT id FROM consent_sessions
+      // WHERE searcher_channel_id = searcherChannelId
+      //   AND registrant_channel_id = registrantChannelId
+      //   AND state = 'declined'
+      // ORDER BY created_at DESC LIMIT 1
+      //
+      // Protección del "no" bilateral: espeja findPendingBetween cambiando SOLO el filtro
+      // de estado a 'declined' (terminal). Un rechazo firme searcher→registrant suprime la
+      // reapertura automática por la otra parte; el declinante sí puede reabrir invirtiendo
+      // los roles (searcher/registrant), en cuyo caso esta búsqueda devuelve null.
+      const { data, error } = await client
+        .from("consent_sessions")
+        .select("id")
+        .eq("searcher_channel_id", searcherChannelId)
+        .eq("registrant_channel_id", registrantChannelId)
+        .eq("state", CONSENT_SESSION_STATES.DECLINED)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`findDeclinedBetween falló: ${error.message}`, error.code);
       }
       if (!data) return null;
 

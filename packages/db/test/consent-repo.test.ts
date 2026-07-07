@@ -83,3 +83,29 @@ describe("ConsentRepo.findPendingBetween (anti-spam de connectFoundPet)", () => 
     expect(result).toBeNull();
   });
 });
+
+describe("ConsentRepo.findDeclinedBetween (protección del 'no' bilateral)", () => {
+  it("filtra por searcher_channel_id + registrant_channel_id + state='declined' y devuelve el consentId", async () => {
+    const eqCalls: EqCall[] = [];
+    const repo = createConsentRepo(makeCapturingClient({ id: CONSENT_ID }, eqCalls));
+
+    const result = await repo.findDeclinedBetween(SEARCHER_CHAN, REGISTRANT_CHAN);
+
+    expect(result).toEqual({ consentId: CONSENT_ID });
+
+    // Mismo orden de columnas que findPendingBetween: searcher primero, registrante despues.
+    const searcherEq = eqCalls.find((c) => c.column === "searcher_channel_id");
+    expect(searcherEq?.value).toBe(SEARCHER_CHAN);
+    const registrantEq = eqCalls.find((c) => c.column === "registrant_channel_id");
+    expect(registrantEq?.value).toBe(REGISTRANT_CHAN);
+    // La diferencia clave con findPendingBetween: filtra por 'declined' (el "no" firme).
+    const stateEq = eqCalls.find((c) => c.column === "state");
+    expect(stateEq?.value).toBe("declined");
+  });
+
+  it("devuelve null cuando no hay sesión declined entre ese par de canales", async () => {
+    const repo = createConsentRepo(makeCapturingClient(null, []));
+    const result = await repo.findDeclinedBetween(SEARCHER_CHAN, REGISTRANT_CHAN);
+    expect(result).toBeNull();
+  });
+});
