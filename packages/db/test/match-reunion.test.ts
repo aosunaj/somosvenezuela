@@ -416,11 +416,15 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
     expect(effective[0]?.values).toEqual({ consentimiento_registrante: "aceptado" });
     expect(effective[1]?.values).toEqual({ reunion_estado: "intercambiado" });
     expect(model.matchState.reunion_estado).toBe("intercambiado");
-    // SOLO aqui aparecen los telefonos, uno por parte, para la entrega punto a punto.
-    expect(res.buscador.telefono).toBe(TEL_BUSCADOR);
-    expect(res.registrante.telefono).toBe(TEL_REGISTRANTE);
     expect(res.buscador.channelId).toBe(BUSCADOR_CHANNEL);
     expect(res.registrante.channelId).toBe(REGISTRANTE_CHANNEL);
+    // FIX 3 (PII landmine): el resultado del intercambio YA NO lee ni devuelve telefono
+    // en absoluto (ni siquiera como propiedad presente pero vacia): una futura edicion
+    // que esparza este resultado en un payload/log no puede reintroducir el phone leak.
+    expect(res.buscador).not.toHaveProperty("telefono");
+    expect(res.registrante).not.toHaveProperty("telefono");
+    expect(JSON.stringify(res)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
   });
 
   it("registrante acepta pero el BUSCADOR no figura aceptado -> accepted_waiting (no intercambia)", async () => {
@@ -450,7 +454,7 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
     expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
   });
 
-  it("IDEMPOTENCIA: dos /conectar seguidos entregan el telefono UNA sola vez", async () => {
+  it("IDEMPOTENCIA: dos /conectar seguidos completan el intercambio UNA sola vez", async () => {
     const capture = emptyCapture();
     const model = baseModel(); // pendiente, buscador aceptado, registrante solicitado
     // MISMO cliente (mismo estado vivo) para ambas llamadas: simula la carrera.
@@ -467,13 +471,14 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
 
     // La PRIMERA intercambia y entrega contacto; la SEGUNDA ya no encuentra solicitud
     // 'solicitado' (la primera la dejo 'aceptado'/'intercambiado') -> not_found, SIN
-    // volver a leer ni entregar telefonos.
+    // volver a resolver el intercambio otra vez.
     expect(first.outcome).toBe("exchanged");
     expect(second.outcome).toBe("not_found");
 
-    // El telefono solo aparece en el resultado de la PRIMERA llamada.
-    expect(JSON.stringify(first)).toContain(TEL_BUSCADOR);
-    expect(JSON.stringify(first)).toContain(TEL_REGISTRANTE);
+    // FIX 3: el telefono ya NO aparece NUNCA (ni en la primera llamada): respondReunion
+    // ya no lo lee para este camino.
+    expect(JSON.stringify(first)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(first)).not.toContain(TEL_REGISTRANTE);
     expect(JSON.stringify(second)).not.toContain(TEL_BUSCADOR);
     expect(JSON.stringify(second)).not.toContain(TEL_REGISTRANTE);
 
