@@ -854,11 +854,21 @@ export function createMatchRepo(client: DbClient): MatchRepo {
 
       // 2) Mismo criterio de correlacion que requestReunion (paso 2): el match cuya
       //    search pertenece al contacto del buscador. Solo LECTURA: ninguna UPDATE.
+      //
+      //    GUARDA (un "NO" queda firme, restaurada de requestReunion/0006 linea ~708):
+      //    SOLO un match aun en su estado inicial ('inactiva') es candidato. Sin este
+      //    filtro, un reencuentro legado Model A ya 'rechazada' (el registrante dijo
+      //    que no), 'intercambiado' (ya conectado) o 'pendiente' (en curso) se devolveria
+      //    como candidato fresco y connectReunion abriria una consent_session NUEVA,
+      //    re-notificando a alguien que ya respondio (o que ya fue conectado). Un
+      //    reencuentro Model B nuevo nace 'inactiva' (DEFAULT del esquema) y Model B
+      //    jamas muta esta columna, asi que los candidatos nuevos no se ven afectados.
       const { data, error } = await client
         .from("matches")
         .select("id, searches!inner(buscador_contact_id)")
         .eq("person_id", personId)
         .eq("searches.buscador_contact_id", buscadorContactId)
+        .eq("reunion_estado", "inactiva")
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle<{ id: string }>();
