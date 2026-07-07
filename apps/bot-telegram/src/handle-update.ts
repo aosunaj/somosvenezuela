@@ -148,8 +148,10 @@ const REUNION_REJECT_COMMANDS: ReadonlySet<string> = new Set(["/rechazar", "/rec
 const REUNION_ACCEPT_REQUESTED =
   "Gracias. Si la otra parte tambien acepta, les pondremos en contacto para reunirse. " +
   "Nadie comparte su contacto sin el si de ambos.";
+// LEGADO Model A: ya NO promete un envio automatico del contacto (ese intercambio
+// directo fue ELIMINADO, guardrail #1). Mensaje honesto: el equipo coordina despues.
 const REUNION_ACCEPT_EXCHANGED =
-  "Gracias. Ambas partes aceptaron: te enviaremos el contacto en un momento para que se reunan.";
+  "Gracias. Ambas partes aceptaron conectarse. Nuestro equipo coordinara el contacto de forma segura.";
 const REUNION_REJECTED =
   "Entendido. No compartiremos tu contacto. Gracias por avisarnos.";
 const REUNION_NOTHING_PENDING =
@@ -644,7 +646,8 @@ async function handleReunionConsent(
   // consent_session pendiente (p. ej. mascota encontrada) donde este canal es el
   // REGISTRANTE. Si el backend encuentra y resuelve una, respondemos el mensaje
   // correcto y TERMINAMOS. Solo si NO habia sesion Model B ('none') caemos al flujo
-  // Model A de reencuentro (revelado de telefono), intacto. Ante un fallo del Model B
+  // Model A de reencuentro LEGADO: ese camino YA NO revela ningun telefono (el
+  // intercambio directo fue eliminado, guardrail #1). Ante un fallo del Model B
   // tambien caemos al Model A: nunca dejamos al usuario sin respuesta (guardrail #1).
   try {
     const outcome = isAccept
@@ -658,7 +661,8 @@ async function handleReunionConsent(
     // Model B no disponible: caemos al Model A (comportamiento previo).
   }
 
-  // MODEL A (reencuentro de personas con revelado de contacto): sin cambios.
+  // MODEL A (reencuentro de personas, LEGADO): ya NO revela ningun telefono; el
+  // intercambio directo de contacto fue eliminado de esta ruta (guardrail #1).
   const decision = isAccept ? "aceptado" : "rechazado";
   try {
     const status = await deps.backend.reunionConsent(decision, channel);

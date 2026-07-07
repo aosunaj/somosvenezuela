@@ -799,14 +799,17 @@ describe("reencuentro: el registrante responde por comando global", () => {
     expect(transport.allText()).toContain("Gracias");
   });
 
-  it("/conectar con doble si (exchanged) avisa que llega el contacto en un momento", async () => {
+  it("/conectar con doble si (exchanged) avisa que el equipo coordinara el contacto, SIN prometer envio automatico", async () => {
+    // Mensaje honesto (guardrail #1): el intercambio directo de telefono fue ELIMINADO
+    // de este camino legado Model A; ya no se promete "te enviaremos el contacto".
     const backend = new FakeBackend({ reunionConsentStatus: "exchanged" });
     const { deps, transport } = makeDeps(backend);
 
     await send(deps, WA, "/conectar");
 
     expect(backend.reunionConsentCalls[0]?.decision).toBe("aceptado");
-    expect(transport.allText()).toContain("te enviaremos el contacto");
+    expect(transport.allText()).toContain("coordinara el contacto");
+    expect(transport.allText().toLowerCase()).not.toContain("te enviaremos el contacto");
   });
 
   it("/rechazar manda decision 'rechazado' y confirma que no se comparte el contacto", async () => {

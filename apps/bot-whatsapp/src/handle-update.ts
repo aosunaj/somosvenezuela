@@ -66,8 +66,10 @@ const REUNION_REJECT_COMMANDS: ReadonlySet<string> = new Set(["/rechazar", "/rec
 const REUNION_ACCEPT_REQUESTED =
   "Gracias. Si la otra parte tambien acepta, les pondremos en contacto para reunirse. " +
   "Nadie comparte su contacto sin el si de ambos.";
+// LEGADO Model A: ya NO promete un envio automatico del contacto (ese intercambio
+// directo fue ELIMINADO, guardrail #1). Mensaje honesto: el equipo coordina despues.
 const REUNION_ACCEPT_EXCHANGED =
-  "Gracias. Ambas partes aceptaron: te enviaremos el contacto en un momento para que se reunan.";
+  "Gracias. Ambas partes aceptaron conectarse. Nuestro equipo coordinara el contacto de forma segura.";
 const REUNION_REJECTED =
   "Entendido. No compartiremos tu contacto. Gracias por avisarnos.";
 const REUNION_NOTHING_PENDING =

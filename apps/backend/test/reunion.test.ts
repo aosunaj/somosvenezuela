@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import {
   serializerCompiler,
@@ -7,27 +7,30 @@ import {
 import type { PlataformaCanal } from "core";
 import type {
   ChannelLinkRepo,
+  ConsentRepo,
   MatchRepo,
   NotificationCreate,
   NotificationRepo,
-  RequestReunionResult,
+  PersonRepo,
+  ReunionCandidate,
   ReunionConsentResult,
   ReunionParteContacto,
 } from "db";
 import { errorHandler } from "../src/errors.js";
 import { registerReunionRoutes } from "../src/routes/reunion.js";
 
-// Tests de las rutas de REENCUENTRO con consentimiento bilateral. Fakes PROPIOS,
-// Fastify a mano. Datos SINTETICOS (telefonos que NO casan el patron venezolano que
-// vigila guardrails-scan).
+// Tests de las rutas de REENCUENTRO (conversion Model A -> Model B, kill del phone
+// leak). Fakes PROPIOS, Fastify a mano. Datos SINTETICOS (telefonos que NO casan el
+// patron venezolano que vigila guardrails-scan).
 //
 // CONTRATO:
-//   - POST /reunion/request : el buscador inicia; gate de menores; avisa al registrante
-//     SIN contacto. Estados: requested | minor | failed.
-//   - POST /reunion/consent : el registrante acepta/rechaza; SOLO con doble 'aceptado'
-//     se comparte contacto (dos notificaciones). El rechazo no comparte nada.
-//   - NUNCA aparece un telefono en una respuesta ni en una notificacion que no sea el
-//     intercambio final tras el doble si.
+//   - POST /reunion/request : el buscador inicia (Model B, sin telefono). Delega en
+//     services/reunion-connect.ts. Estados: requested | minor | human_review | failed.
+//   - POST /reunion/consent : LEGADO Model A (el registrante /conectar|/rechazar de
+//     ANTES de esta conversion). Se mantiene por compatibilidad con filas viejas, pero
+//     el intercambio final YA NO comparte telefono (defensa en profundidad): el
+//     contacto real solo viaja por el reveal bilateral del relay (Slice C).
+//   - NUNCA aparece un telefono en NINGUNA respuesta ni notificacion de este archivo.
 
 const PERSON_ID = "a0000000-0000-4000-8000-000000000001";
 const MATCH_ID = "b0000000-0000-4000-8000-000000000001";
@@ -35,6 +38,7 @@ const BUSCADOR_CONTACT = "c0000000-0000-4000-8000-0000000000b1";
 const REGISTRANTE_CONTACT = "c0000000-0000-4000-8000-0000000000a1";
 const BUSCADOR_CHANNEL = "e0000000-0000-4000-8000-0000000000b1";
 const REGISTRANTE_CHANNEL = "e0000000-0000-4000-8000-0000000000a1";
+const CONSENT_ID = "d0000000-0000-4000-8000-000000000001";
 
 // Telefonos SINTETICOS que NO casan /\+58 4\d{2}.../ (scanner de guardrails).
 const TEL_BUSCADOR = "tel-sintetico-buscador";
@@ -45,18 +49,27 @@ const REGISTRANTE_CHANNEL_ID = { plataforma: "telegram" as PlataformaCanal, chat
 
 interface Calls {
   notifications: NotificationCreate[];
-  requestReunionArgs: Array<{ buscadorContactId: string; personId: string }>;
+  findReunionCandidateArgs: Array<{ buscadorContactId: string; personId: string }>;
   respondReunionArgs: Array<{ registranteContactId: string; decision: string }>;
+  openConsentSessionArgs: Array<{
+    matchId: string;
+    searcherChannelId: string;
+    registrantChannelId: string;
+  }>;
+  acceptConsentArgs: Array<{ consentId: string; party: string }>;
 }
 
 function makeCalls(): Calls {
-  return { notifications: [], requestReunionArgs: [], respondReunionArgs: [] };
+  return {
+    notifications: [],
+    findReunionCandidateArgs: [],
+    respondReunionArgs: [],
+    openConsentSessionArgs: [],
+    acceptConsentArgs: [],
+  };
 }
 
-/**
- * Fake de channelLinkRepo: resuelve el contacto dueno por (plataforma, chatId). Mapea
- * el chatId del buscador y del registrante a sus contactos; cualquier otro -> null.
- */
+/** Fake de channelLinkRepo: resuelve el contacto/canal dueno por (plataforma, chatId). */
 function makeFakeChannelLinkRepo(): ChannelLinkRepo {
   return {
     async ensureChannel() {
@@ -67,18 +80,35 @@ function makeFakeChannelLinkRepo(): ChannelLinkRepo {
       if (chatId === REGISTRANTE_CHANNEL_ID.chatId) return REGISTRANTE_CONTACT;
       return null;
     },
+    async findChannelIdByChannel(_plataforma, chatId) {
+      if (chatId === BUSCADOR_CHANNEL_ID.chatId) return BUSCADOR_CHANNEL;
+      if (chatId === REGISTRANTE_CHANNEL_ID.chatId) return REGISTRANTE_CHANNEL;
+      return null;
+    },
+    async findChannelIdByContact(contactId) {
+      if (contactId === REGISTRANTE_CONTACT) return REGISTRANTE_CHANNEL;
+      if (contactId === BUSCADOR_CONTACT) return BUSCADOR_CHANNEL;
+      return null;
+    },
   };
 }
 
-/** Fake de matchRepo con requestReunion/respondReunion programables por test. */
-function makeFakeMatchRepo(
-  calls: Calls,
-  requestResult: RequestReunionResult,
-  respondResult: ReunionConsentResult,
-): MatchRepo {
+interface MatchRepoConfig {
+  candidate?: ReunionCandidate | null;
+  respondResult?: ReunionConsentResult;
+}
+
+/** Fake de matchRepo: findReunionCandidate (Model B) + respondReunion (legado). */
+function makeFakeMatchRepo(calls: Calls, config: MatchRepoConfig): MatchRepo {
+  const candidate: ReunionCandidate | null =
+    config.candidate === undefined
+      ? { matchId: MATCH_ID, isMinor: false, registrantContactId: REGISTRANTE_CONTACT }
+      : config.candidate;
+  const respondResult: ReunionConsentResult = config.respondResult ?? { outcome: "not_found" };
+
   return {
     async create() {
-      throw new Error("no usado");
+      throw new Error("no usado en estos tests");
     },
     async listPendingWithContext() {
       return [];
@@ -92,15 +122,54 @@ function makeFakeMatchRepo(
     async getConfirmContext() {
       return null;
     },
-    async requestReunion(input) {
-      calls.requestReunionArgs.push(input);
-      return requestResult;
+    async requestReunion() {
+      throw new Error("no usado: /reunion/request usa findReunionCandidate (Model B)");
     },
     async respondReunion(input) {
       calls.respondReunionArgs.push(input);
       return respondResult;
     },
+    async findReunionCandidate(input) {
+      calls.findReunionCandidateArgs.push(input);
+      return candidate;
+    },
   };
+}
+
+interface PersonRepoConfig {
+  estado?: string | null;
+}
+
+function makeFakePersonRepo(config: PersonRepoConfig): PersonRepo {
+  const estado = config.estado === undefined ? "desaparecida" : config.estado;
+  return {
+    async getEstadoById() {
+      return estado;
+    },
+  } as unknown as PersonRepo;
+}
+
+interface ConsentRepoConfig {
+  pendingBetween?: { consentId: string } | null;
+}
+
+function makeFakeConsentRepo(calls: Calls, config: ConsentRepoConfig = {}): ConsentRepo {
+  return {
+    async findPendingBetween() {
+      return config.pendingBetween ?? null;
+    },
+    async openConsentSession(input) {
+      calls.openConsentSessionArgs.push(input);
+      return CONSENT_ID;
+    },
+    async acceptConsent(consentId, party) {
+      calls.acceptConsentArgs.push({ consentId, party });
+      return "accepted_one";
+    },
+    async markConsentExpired() {
+      /* no-op */
+    },
+  } as unknown as ConsentRepo;
 }
 
 function makeFakeNotificationRepo(calls: Calls): NotificationRepo {
@@ -130,16 +199,18 @@ function makeFakeNotificationRepo(calls: Calls): NotificationRepo {
   };
 }
 
-function parte(contactId: string, channelId: string | null, telefono: string | null): ReunionParteContacto {
-  return { contactId, channelId, telefono };
+// FIX 3: ReunionParteContacto ya no lleva telefono (respondReunion ya no lo lee).
+function parte(contactId: string, channelId: string | null): ReunionParteContacto {
+  return { contactId, channelId };
 }
 
 let app: FastifyInstance;
 let calls: Calls;
 
 function buildWith(
-  requestResult: RequestReunionResult,
-  respondResult: ReunionConsentResult,
+  matchConfig: MatchRepoConfig = {},
+  personConfig: PersonRepoConfig = {},
+  consentConfig: ConsentRepoConfig = {},
 ): void {
   calls = makeCalls();
   app = Fastify({ logger: false });
@@ -148,28 +219,20 @@ function buildWith(
   app.setErrorHandler(errorHandler);
   registerReunionRoutes(app, {
     channelLinkRepo: makeFakeChannelLinkRepo(),
-    matchRepo: makeFakeMatchRepo(calls, requestResult, respondResult),
+    matchRepo: makeFakeMatchRepo(calls, matchConfig),
+    personRepo: makeFakePersonRepo(personConfig),
+    consentRepo: makeFakeConsentRepo(calls, consentConfig),
     notificationRepo: makeFakeNotificationRepo(calls),
   });
 }
-
-const REQUEST_NOOP: RequestReunionResult = { outcome: "not_found" };
-const RESPOND_NOOP: ReunionConsentResult = { outcome: "not_found" };
 
 afterEach(async () => {
   await app.close();
 });
 
-describe("POST /reunion/request (el buscador inicia)", () => {
-  it("'requested' -> 200 status:requested y notifica al registrante SIN contacto", async () => {
-    buildWith(
-      {
-        outcome: "requested",
-        matchId: MATCH_ID,
-        registrante: { contactId: REGISTRANTE_CONTACT, channelId: REGISTRANTE_CHANNEL },
-      },
-      RESPOND_NOOP,
-    );
+describe("POST /reunion/request (Model B: sin telefono)", () => {
+  it("caso feliz -> 200 status:requested; abre consent, pre-acepta al buscador, notifica al registrante con codigo (sin telefono)", async () => {
+    buildWith();
     await app.ready();
 
     const res = await app.inject({
@@ -180,24 +243,30 @@ describe("POST /reunion/request (el buscador inicia)", () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "requested" });
-    // Correlaciono al buscador por su canal.
-    expect(calls.requestReunionArgs).toEqual([
+
+    expect(calls.findReunionCandidateArgs).toEqual([
       { buscadorContactId: BUSCADOR_CONTACT, personId: PERSON_ID },
     ]);
-    // Una notificacion al registrante, SIN telefono de nadie (guardrail #1).
+    expect(calls.openConsentSessionArgs).toEqual([
+      { matchId: MATCH_ID, searcherChannelId: BUSCADOR_CHANNEL, registrantChannelId: REGISTRANTE_CHANNEL },
+    ]);
+    expect(calls.acceptConsentArgs).toEqual([{ consentId: CONSENT_ID, party: "searcher" }]);
+
+    // Una notificacion al registrante, con el codigo, SIN telefono de nadie.
     expect(calls.notifications).toHaveLength(1);
     const notif = calls.notifications[0];
-    expect(notif?.contact_id).toBe(REGISTRANTE_CONTACT);
     expect(notif?.channel_id).toBe(REGISTRANTE_CHANNEL);
     const payload = JSON.stringify(notif?.payload);
-    expect(payload.toLowerCase()).toContain("/conectar");
-    expect(payload).not.toContain("telefono");
+    expect(payload).toContain(CONSENT_ID);
+    expect(payload.toLowerCase()).not.toContain("telefono");
     expect(payload).not.toContain(TEL_REGISTRANTE);
     expect(payload).not.toContain(TEL_BUSCADOR);
   });
 
-  it("'minor_blocked' -> 200 status:minor y NO notifica (guardrail #2 antitrata)", async () => {
-    buildWith({ outcome: "minor_blocked" }, RESPOND_NOOP);
+  it("candidato menor -> 200 status:minor y NO notifica (gate historico del reencuentro)", async () => {
+    buildWith({
+      candidate: { matchId: MATCH_ID, isMinor: true, registrantContactId: REGISTRANTE_CONTACT },
+    });
     await app.ready();
 
     const res = await app.inject({
@@ -211,10 +280,36 @@ describe("POST /reunion/request (el buscador inicia)", () => {
     expect(calls.notifications).toHaveLength(0);
   });
 
-  it("'already_handled' -> 200 status:failed y NO notifica (un 'no' firme, sin reabrir)", async () => {
-    // El repo dice que el reencuentro ya estaba gestionado (cerrado o en curso): la ruta
-    // responde generico 'failed' y NO encola un nuevo aviso al registrante.
-    buildWith({ outcome: "already_handled" }, RESPOND_NOOP);
+  it("estado 'fallecida' -> 200 status:human_review; NUNCA auto-conecta (guardrail #3)", async () => {
+    buildWith({}, { estado: "fallecida" });
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/request",
+      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "human_review" });
+    expect(calls.openConsentSessionArgs).toHaveLength(0);
+    expect(calls.notifications).toHaveLength(0);
+  });
+
+  it("estado 'reunida' (caso ya resuelto) -> 200 status:human_review; no re-auto-conecta", async () => {
+    buildWith({}, { estado: "reunida" });
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/request",
+      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "human_review" });
+  });
+
+  it("sin match correlacionado -> 200 status:failed (generico, sin revelar nada)", async () => {
+    buildWith({ candidate: null });
     await app.ready();
     const res = await app.inject({
       method: "POST",
@@ -226,21 +321,8 @@ describe("POST /reunion/request (el buscador inicia)", () => {
     expect(calls.notifications).toHaveLength(0);
   });
 
-  it("'not_found' -> 200 status:failed (generico, sin revelar nada)", async () => {
-    buildWith({ outcome: "not_found" }, RESPOND_NOOP);
-    await app.ready();
-    const res = await app.inject({
-      method: "POST",
-      url: "/reunion/request",
-      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: "failed" });
-    expect(calls.notifications).toHaveLength(0);
-  });
-
-  it("canal desconocido -> 200 status:failed sin tocar el repo de reencuentro", async () => {
-    buildWith(REQUEST_NOOP, RESPOND_NOOP);
+  it("canal desconocido -> 200 status:failed sin tocar el servicio", async () => {
+    buildWith();
     await app.ready();
     const res = await app.inject({
       method: "POST",
@@ -249,11 +331,25 @@ describe("POST /reunion/request (el buscador inicia)", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "failed" });
-    expect(calls.requestReunionArgs).toHaveLength(0);
+    expect(calls.findReunionCandidateArgs).toHaveLength(0);
+  });
+
+  it("anti-spam: ya hay consent pendiente -> 200 status:requested sin re-notificar", async () => {
+    buildWith({}, {}, { pendingBetween: { consentId: CONSENT_ID } });
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/request",
+      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "requested" });
+    expect(calls.openConsentSessionArgs).toHaveLength(0);
+    expect(calls.notifications).toHaveLength(0);
   });
 
   it("body invalido (personId no uuid) -> 400", async () => {
-    buildWith(REQUEST_NOOP, RESPOND_NOOP);
+    buildWith();
     await app.ready();
     const res = await app.inject({
       method: "POST",
@@ -264,12 +360,14 @@ describe("POST /reunion/request (el buscador inicia)", () => {
   });
 });
 
-describe("POST /reunion/consent (el registrante responde)", () => {
+describe("POST /reunion/consent (LEGADO Model A: telefono ELIMINADO del intercambio)", () => {
   it("RECHAZO -> 200 status:rejected, avisa al buscador SIN compartir contacto", async () => {
-    buildWith(REQUEST_NOOP, {
-      outcome: "rejected",
-      matchId: MATCH_ID,
-      buscador: { contactId: BUSCADOR_CONTACT, channelId: BUSCADOR_CHANNEL },
+    buildWith({
+      respondResult: {
+        outcome: "rejected",
+        matchId: MATCH_ID,
+        buscador: { contactId: BUSCADOR_CONTACT, channelId: BUSCADOR_CHANNEL },
+      },
     });
     await app.ready();
 
@@ -284,7 +382,6 @@ describe("POST /reunion/consent (el registrante responde)", () => {
     expect(calls.respondReunionArgs).toEqual([
       { registranteContactId: REGISTRANTE_CONTACT, decision: "rechazado" },
     ]);
-    // Una notificacion al buscador, SIN telefono de nadie.
     expect(calls.notifications).toHaveLength(1);
     expect(calls.notifications[0]?.contact_id).toBe(BUSCADOR_CONTACT);
     const payload = JSON.stringify(calls.notifications[0]?.payload);
@@ -292,12 +389,14 @@ describe("POST /reunion/consent (el registrante responde)", () => {
     expect(payload).not.toContain(TEL_REGISTRANTE);
   });
 
-  it("DOBLE SI -> 200 status:exchanged y DOS notificaciones, cada una con el contacto de la OTRA parte", async () => {
-    buildWith(REQUEST_NOOP, {
-      outcome: "exchanged",
-      matchId: MATCH_ID,
-      buscador: parte(BUSCADOR_CONTACT, BUSCADOR_CHANNEL, TEL_BUSCADOR),
-      registrante: parte(REGISTRANTE_CONTACT, REGISTRANTE_CHANNEL, TEL_REGISTRANTE),
+  it("DOBLE SI -> 200 status:exchanged, avisa a ambas partes SIN NINGUN telefono (phone leak eliminado)", async () => {
+    buildWith({
+      respondResult: {
+        outcome: "exchanged",
+        matchId: MATCH_ID,
+        buscador: parte(BUSCADOR_CONTACT, BUSCADOR_CHANNEL),
+        registrante: parte(REGISTRANTE_CONTACT, REGISTRANTE_CHANNEL),
+      },
     });
     await app.ready();
 
@@ -310,24 +409,19 @@ describe("POST /reunion/consent (el registrante responde)", () => {
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "exchanged" });
 
-    // Exactamente DOS notificaciones de intercambio.
-    expect(calls.notifications).toHaveLength(2);
-    const aBuscador = calls.notifications.find((n) => n.contact_id === BUSCADOR_CONTACT);
-    const aRegistrante = calls.notifications.find((n) => n.contact_id === REGISTRANTE_CONTACT);
-
-    // Al buscador le llega el telefono del REGISTRANTE (no el suyo).
-    const pBuscador = JSON.stringify(aBuscador?.payload);
-    expect(pBuscador).toContain(TEL_REGISTRANTE);
-    expect(pBuscador).not.toContain(TEL_BUSCADOR);
-
-    // Al registrante le llega el telefono del BUSCADOR (no el suyo).
-    const pRegistrante = JSON.stringify(aRegistrante?.payload);
-    expect(pRegistrante).toContain(TEL_BUSCADOR);
-    expect(pRegistrante).not.toContain(TEL_REGISTRANTE);
+    // Notifica a ambas partes, pero JAMAS con un telefono (guardrail #1). El unico
+    // punto de phone-reveal quedo eliminado en esta conversion.
+    expect(calls.notifications.length).toBeGreaterThan(0);
+    for (const notif of calls.notifications) {
+      const payload = JSON.stringify(notif.payload);
+      expect(payload).not.toContain(TEL_BUSCADOR);
+      expect(payload).not.toContain(TEL_REGISTRANTE);
+      expect(payload.toLowerCase()).not.toContain("telefono de contacto");
+    }
   });
 
   it("'accepted_waiting' -> 200 status:accepted_waiting y NO comparte contacto", async () => {
-    buildWith(REQUEST_NOOP, { outcome: "accepted_waiting", matchId: MATCH_ID });
+    buildWith({ respondResult: { outcome: "accepted_waiting", matchId: MATCH_ID } });
     await app.ready();
     const res = await app.inject({
       method: "POST",
@@ -336,12 +430,33 @@ describe("POST /reunion/consent (el registrante responde)", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "accepted_waiting" });
-    // NUNCA se comparte contacto sin el doble si: cero notificaciones.
     expect(calls.notifications).toHaveLength(0);
   });
 
+  // FIX 2 (guardrail #3): una solicitud legada 'pendiente' cuya persona ya esta
+  // 'fallecida'/reunida/a_salvo jamas debe anunciar el intercambio. respondReunion
+  // devuelve 'human_review' en ese caso: la ruta NO tiene un branch explicito para el
+  // (cae al mismo fallback seguro que 'accepted_waiting'), asi que ni el status ni las
+  // notificaciones anuncian una conexion que nunca ocurrio.
+  it("'human_review' (persona fallecida) -> status seguro (NUNCA 'exchanged') y SIN notificar la conexion", async () => {
+    buildWith({ respondResult: { outcome: "human_review", matchId: MATCH_ID } });
+    await app.ready();
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/consent",
+      payload: { channel: REGISTRANTE_CHANNEL_ID, decision: "aceptado" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).not.toEqual({ status: "exchanged" });
+    expect(calls.notifications).toHaveLength(0);
+    for (const notif of calls.notifications) {
+      const payload = JSON.stringify(notif.payload);
+      expect(payload).not.toContain("aceptaron conectarse");
+    }
+  });
+
   it("'not_found' -> 200 status:not_found, sin notificar", async () => {
-    buildWith(REQUEST_NOOP, { outcome: "not_found" });
+    buildWith({ respondResult: { outcome: "not_found" } });
     await app.ready();
     const res = await app.inject({
       method: "POST",
@@ -354,7 +469,7 @@ describe("POST /reunion/consent (el registrante responde)", () => {
   });
 
   it("canal desconocido -> 200 status:not_found sin tocar el repo", async () => {
-    buildWith(REQUEST_NOOP, RESPOND_NOOP);
+    buildWith();
     await app.ready();
     const res = await app.inject({
       method: "POST",
@@ -367,7 +482,7 @@ describe("POST /reunion/consent (el registrante responde)", () => {
   });
 
   it("decision invalida -> 400", async () => {
-    buildWith(REQUEST_NOOP, RESPOND_NOOP);
+    buildWith();
     await app.ready();
     const res = await app.inject({
       method: "POST",

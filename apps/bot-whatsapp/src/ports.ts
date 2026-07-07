@@ -50,11 +50,13 @@ export type PublicPetResult = PublicPet & { readonly score?: number };
 /**
  * Estado de la solicitud de reencuentro que el backend devuelve al BUSCADOR. Espeja el
  * `request_reunion` de la maquina de `core`. NO transporta contacto (guardrail #1):
- *   - 'requested' : se aviso a la otra parte; se espera su respuesta.
- *   - 'minor'     : la persona es menor; requiere entidad verificada (guardrail #2).
- *   - 'failed'    : no se pudo iniciar. Generico, sin revelar si el registro existe.
+ *   - 'requested'     : se aviso a la otra parte; se espera su respuesta.
+ *   - 'minor'         : la persona es menor; requiere entidad verificada (guardrail #2).
+ *   - 'human_review'  : el estado de la persona (fallecida, caso ya resuelto, o
+ *                       desconocido) impide la auto-conexion (Model B, guardrail #3).
+ *   - 'failed'        : no se pudo iniciar. Generico, sin revelar si el registro existe.
  */
-export type ReunionRequestStatus = "requested" | "minor" | "failed";
+export type ReunionRequestStatus = "requested" | "minor" | "human_review" | "failed";
 
 /** Decision del REGISTRANTE ante la solicitud de reencuentro (/conectar | /rechazar). */
 export type ReunionDecision = "aceptado" | "rechazado";

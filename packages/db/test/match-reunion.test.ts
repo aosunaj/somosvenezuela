@@ -43,8 +43,12 @@ interface MatchState {
 
 /** Modelo en memoria que el fake consulta. Configurable por test. */
 interface Model {
-  /** Persona: edad + contacto del registrante. */
-  person: { edad: number | null; contact_id: string | null } | null;
+  /**
+   * Persona: edad + contacto del registrante + estado (FIX 2: gate de guardrail #3 en
+   * respondReunion). `estado` es opcional para no romper los overrides existentes que
+   * solo prueban edad/contact_id (esos tests no ejercitan el camino de respondReunion).
+   */
+  person: { edad: number | null; contact_id: string | null; estado?: string | null } | null;
   /** ¿La persona tiene fila en `minors`? */
   isMinorRow: boolean;
   /** ¿Existe un match buscador<->persona resoluble? */
@@ -107,17 +111,33 @@ function makeFakeClient(model: Model, capture: Capture): DbClient {
       if (relation === "persons") return model.person;
       if (relation === "minors") return model.isMinorRow ? { id: "minor-row" } : null;
       if (relation === "matches") {
-        // requestReunion: select('id, searches!inner(...)') -> el match existe o no.
+        // requestReunion / findReunionCandidate: select('id, searches!inner(...)').
         if (selected.includes("searches!inner")) {
-          return model.matchExists ? { id: MATCH_ID } : null;
+          if (!model.matchExists) return null;
+          // FIX 1: findReunionCandidate anade `.eq('reunion_estado', 'inactiva')` (un
+          // "NO" del registrante, o cualquier reencuentro ya en curso/cerrado, queda
+          // firme: no se reabre). requestReunion NO filtra por esta columna en su
+          // SELECT (solo en su UPDATE), asi que el filtro solo aplica si esta presente.
+          if (
+            "reunion_estado" in filters &&
+            filters["reunion_estado"] !== model.matchState.reunion_estado
+          ) {
+            return null;
+          }
+          return { id: MATCH_ID };
         }
-        // respondReunion: select('id, consentimiento_buscador, persons!inner(...)')
-        //   filtrado por consentimiento_registrante='solicitado'. Solo resuelve si el
-        //   estado vivo sigue 'solicitado' (asi una segunda llamada ve null si ya cambio).
+        // respondReunion: select('id, consentimiento_buscador, persons!inner(contact_id,
+        //   estado)') filtrado por consentimiento_registrante='solicitado'. Solo resuelve
+        //   si el estado vivo sigue 'solicitado' (asi una segunda llamada ve null si ya
+        //   cambio). FIX 2: incluye persons.estado (guardrail #3 en el camino ACEPTAR).
         if (selected.includes("persons!inner")) {
           if (!model.matchExists) return null;
           if (model.matchState.consentimiento_registrante !== "solicitado") return null;
-          return { id: MATCH_ID, consentimiento_buscador: model.matchState.consentimiento_buscador };
+          return {
+            id: MATCH_ID,
+            consentimiento_buscador: model.matchState.consentimiento_buscador,
+            persons: { estado: model.person?.estado ?? null },
+          };
         }
         // getById: select('*').eq('id') -> fila completa del estado vivo.
         return model.matchExists ? buildMatchRow(model.matchState) : null;
@@ -195,7 +215,10 @@ function makeFakeClient(model: Model, capture: Capture): DbClient {
 
 function baseModel(overrides: Partial<Model> = {}): Model {
   return {
-    person: { edad: 30, contact_id: REGISTRANTE_CONTACT },
+    // estado 'desaparecida' por defecto: dentro de la allow-list CONNECTABLE_ESTADOS,
+    // asi los tests existentes de respondReunion (que no ejercitan el gate del FIX 2)
+    // siguen alcanzando 'exchanged' sin cambios.
+    person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "desaparecida" },
     isMinorRow: false,
     matchExists: true,
     matchState: {
@@ -393,11 +416,15 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
     expect(effective[0]?.values).toEqual({ consentimiento_registrante: "aceptado" });
     expect(effective[1]?.values).toEqual({ reunion_estado: "intercambiado" });
     expect(model.matchState.reunion_estado).toBe("intercambiado");
-    // SOLO aqui aparecen los telefonos, uno por parte, para la entrega punto a punto.
-    expect(res.buscador.telefono).toBe(TEL_BUSCADOR);
-    expect(res.registrante.telefono).toBe(TEL_REGISTRANTE);
     expect(res.buscador.channelId).toBe(BUSCADOR_CHANNEL);
     expect(res.registrante.channelId).toBe(REGISTRANTE_CHANNEL);
+    // FIX 3 (PII landmine): el resultado del intercambio YA NO lee ni devuelve telefono
+    // en absoluto (ni siquiera como propiedad presente pero vacia): una futura edicion
+    // que esparza este resultado en un payload/log no puede reintroducir el phone leak.
+    expect(res.buscador).not.toHaveProperty("telefono");
+    expect(res.registrante).not.toHaveProperty("telefono");
+    expect(JSON.stringify(res)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
   });
 
   it("registrante acepta pero el BUSCADOR no figura aceptado -> accepted_waiting (no intercambia)", async () => {
@@ -427,7 +454,7 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
     expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
   });
 
-  it("IDEMPOTENCIA: dos /conectar seguidos entregan el telefono UNA sola vez", async () => {
+  it("IDEMPOTENCIA: dos /conectar seguidos completan el intercambio UNA sola vez", async () => {
     const capture = emptyCapture();
     const model = baseModel(); // pendiente, buscador aceptado, registrante solicitado
     // MISMO cliente (mismo estado vivo) para ambas llamadas: simula la carrera.
@@ -444,13 +471,14 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
 
     // La PRIMERA intercambia y entrega contacto; la SEGUNDA ya no encuentra solicitud
     // 'solicitado' (la primera la dejo 'aceptado'/'intercambiado') -> not_found, SIN
-    // volver a leer ni entregar telefonos.
+    // volver a resolver el intercambio otra vez.
     expect(first.outcome).toBe("exchanged");
     expect(second.outcome).toBe("not_found");
 
-    // El telefono solo aparece en el resultado de la PRIMERA llamada.
-    expect(JSON.stringify(first)).toContain(TEL_BUSCADOR);
-    expect(JSON.stringify(first)).toContain(TEL_REGISTRANTE);
+    // FIX 3: el telefono ya NO aparece NUNCA (ni en la primera llamada): respondReunion
+    // ya no lo lee para este camino.
+    expect(JSON.stringify(first)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(first)).not.toContain(TEL_REGISTRANTE);
     expect(JSON.stringify(second)).not.toContain(TEL_BUSCADOR);
     expect(JSON.stringify(second)).not.toContain(TEL_REGISTRANTE);
 
@@ -459,5 +487,266 @@ describe("matchRepo.respondReunion (registrante responde)", () => {
       (u) => u.values["reunion_estado"] === "intercambiado",
     );
     expect(exchanges).toHaveLength(1);
+  });
+});
+
+// ── FIX 2 (HIGH, guardrail #3): el camino ACEPTAR de respondReunion (legado Model A)
+// debe respetar el estado ACTUAL de la persona antes de declarar el intercambio. Sin
+// este gate, una solicitud 'pendiente' de ANTES de esta conversion completa el doble
+// "si" (y la ruta anuncia "ambas partes aceptaron conectarse") aunque la persona ya
+// este 'fallecida'/'reunida'/'a_salvo' — auto-conectando un caso cerrado sin revision
+// humana. El rechazo NUNCA se gatea por estado: declinar siempre es seguro.
+describe("matchRepo.respondReunion — gate de estado en ACEPTAR (guardrail #3)", () => {
+  it("persona 'fallecida' -> human_review, NO transiciona a intercambiado ni entrega contacto", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "fallecida" },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "aceptado",
+    });
+
+    expect(res.outcome).toBe("human_review");
+    if (res.outcome !== "human_review") throw new Error("unreachable");
+    expect(res.matchId).toBe(MATCH_ID);
+    // El "si" del registrante SI queda registrado (el caso cae a revision humana, no se
+    // pierde), pero JAMAS se declara el intercambio.
+    expect(model.matchState.consentimiento_registrante).toBe("aceptado");
+    expect(model.matchState.reunion_estado).not.toBe("intercambiado");
+    // Nunca se entrega telefono para un caso fallecido.
+    expect(JSON.stringify(res)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
+  });
+
+  it("persona con estado desconocido (null) -> human_review, fail-closed", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: null },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "aceptado",
+    });
+
+    expect(res.outcome).toBe("human_review");
+    expect(model.matchState.reunion_estado).not.toBe("intercambiado");
+  });
+
+  it("persona 'desaparecida' -> sigue llegando a exchanged (sin regresion)", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "desaparecida" },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "aceptado",
+    });
+
+    expect(res.outcome).toBe("exchanged");
+  });
+
+  it("RECHAZO se mantiene seguro sin importar el estado (declinar siempre es seguro)", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      person: { edad: 30, contact_id: REGISTRANTE_CONTACT, estado: "fallecida" },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.respondReunion({
+      registranteContactId: REGISTRANTE_CONTACT,
+      decision: "rechazado",
+    });
+
+    expect(res.outcome).toBe("rejected");
+  });
+});
+
+// ── findReunionCandidate: resolucion SIN MUTAR (Model B, kill del phone leak) ──
+//
+// Reunion Model B (apps/backend/src/services/reunion-connect.ts) necesita el matchId
+// correlacionado + el gate de menores del reencuentro, pero SIN ninguna escritura sobre
+// matches.consentimiento_*/reunion_estado (esas columnas quedan como legado Modelo A,
+// jamas se vuelven a mutar desde el flujo nuevo). Preserva el gate de menores HISTORICO
+// (edad null NO bloquea) documentado en `isMinor` — no lo endurecemos aqui.
+describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
+  it("persona inexistente -> null", async () => {
+    const repo = createMatchRepo(makeFakeClient(baseModel({ person: null }), emptyCapture()));
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+    expect(res).toBeNull();
+  });
+
+  it("sin match buscador<->persona -> null", async () => {
+    const repo = createMatchRepo(
+      makeFakeClient(baseModel({ matchExists: false }), emptyCapture()),
+    );
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+    expect(res).toBeNull();
+  });
+
+  it("persona menor por EDAD -> isMinor true, sin mutar el match", async () => {
+    const capture = emptyCapture();
+    // Match FRESCO ('inactiva'): un candidato Model B real nace asi (ver FIX 1 abajo).
+    const model = baseModel({
+      person: { edad: 15, contact_id: REGISTRANTE_CONTACT },
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toEqual({
+      matchId: MATCH_ID,
+      isMinor: true,
+      registrantContactId: REGISTRANTE_CONTACT,
+    });
+    // NUNCA una UPDATE: es un metodo de solo lectura.
+    expect(capture.updates).toHaveLength(0);
+  });
+
+  it("persona menor por FILA en minors -> isMinor true", async () => {
+    const capture = emptyCapture();
+    const model = baseModel({
+      isMinorRow: true,
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res?.isMinor).toBe(true);
+    expect(capture.updates).toHaveLength(0);
+  });
+
+  it("adulto con match existente -> candidato sin telefono ni mutacion", async () => {
+    const capture = emptyCapture();
+    // Match FRESCO ('inactiva'): un candidato Model B real nace asi (ver FIX 1 abajo).
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, capture));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toEqual({
+      matchId: MATCH_ID,
+      isMinor: false,
+      registrantContactId: REGISTRANTE_CONTACT,
+    });
+    expect(JSON.stringify(res)).not.toContain(TEL_BUSCADOR);
+    expect(JSON.stringify(res)).not.toContain(TEL_REGISTRANTE);
+    // Solo lectura: cero UPDATE, sin importar el resultado.
+    expect(capture.updates).toHaveLength(0);
+  });
+
+  it("edad NULL no bloquea (comportamiento HISTORICO preservado, no lo endurecemos)", async () => {
+    const model = baseModel({
+      person: { edad: null, contact_id: REGISTRANTE_CONTACT },
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res?.isMinor).toBe(false);
+  });
+
+  // ── FIX 1 (HIGH, "un NO queda firme"): findReunionCandidate NO debe reabrir un
+  // reencuentro legado Model A que ya salio de su estado inicial ('inactiva'). Sin
+  // este guard, un match ya 'rechazada'/'intercambiado'/'pendiente' se devolveria
+  // como candidato y connectReunion abriria una consent_session NUEVA, re-notificando
+  // a un registrante que YA dijo que no (o que ya fue conectado).
+  it("match ya 'rechazada' (legado Model A) -> null, NO reabre un NO firme", async () => {
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "aceptado",
+        consentimiento_registrante: "rechazado",
+        reunion_estado: "rechazada",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toBeNull();
+  });
+
+  it("match ya 'intercambiado' (legado Model A) -> null, NO reabre un caso ya conectado", async () => {
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "aceptado",
+        consentimiento_registrante: "aceptado",
+        reunion_estado: "intercambiado",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toBeNull();
+  });
+
+  it("match ya 'pendiente' (legado Model A en curso) -> null, no abre un segundo camino en paralelo", async () => {
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "aceptado",
+        consentimiento_registrante: "solicitado",
+        reunion_estado: "pendiente",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toBeNull();
   });
 });

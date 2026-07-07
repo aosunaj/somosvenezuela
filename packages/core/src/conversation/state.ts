@@ -164,14 +164,18 @@ export type MarkFoundPetResult =
  * Resultado de `request_reunion`. Discrimina por `status` para que la maquina de un
  * mensaje cálido y adecuado SIN exponer contacto alguno (el intercambio real ocurre
  * despues, asincronamente, por notificacion tras el doble si):
- *   - 'requested' : se aviso a la otra parte y se espera su respuesta.
- *   - 'minor'     : la persona es menor; requiere entidad verificada (guardrail #2).
- *   - 'failed'    : no se pudo iniciar (no encontrada o error). Mensaje generico, sin
- *                   revelar si el registro existe ni de quien es (guardrail #1).
+ *   - 'requested'     : se aviso a la otra parte y se espera su respuesta.
+ *   - 'minor'         : la persona es menor; requiere entidad verificada (guardrail #2).
+ *   - 'human_review'  : el estado de la persona (p. ej. fallecida, o un caso ya resuelto)
+ *                       impide la auto-conexion (Model B); un caso asi va SIEMPRE a
+ *                       revision humana, nunca se auto-conecta (guardrail #3).
+ *   - 'failed'        : no se pudo iniciar (no encontrada o error). Mensaje generico, sin
+ *                       revelar si el registro existe ni de quien es (guardrail #1).
  */
 export type RequestReunionResult =
   | { readonly type: "request_reunion"; readonly status: "requested" }
   | { readonly type: "request_reunion"; readonly status: "minor" }
+  | { readonly type: "request_reunion"; readonly status: "human_review" }
   | { readonly type: "request_reunion"; readonly status: "failed" };
 
 /**

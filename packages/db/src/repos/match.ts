@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { esMenor } from "core";
+import { esMenor, isConnectableEstado } from "core";
 import type { PublicPerson } from "core";
 import type { DbClient } from "../client.js";
 import { DbError } from "../errors.js";
@@ -120,9 +120,12 @@ export interface MatchConfirmContext {
 // ── Reencuentro: consentimiento bilateral (migrations/0006) ──────────────────
 //
 // El flujo de reencuentro NO comparte contacto hasta que AMBAS partes aceptan. Estos
-// tipos modelan el resultado de cada paso SIN exponer PII de contacto: los telefonos
-// solo aparecen en `ReunionExchange`, que la ruta usa SOLO dentro del intercambio
-// final (doble aceptado) para armar la notificacion punto a punto.
+// tipos modelan el resultado de cada paso SIN exponer PII de contacto.
+//
+// FIX 3 (PII landmine): el intercambio legado Model A YA NO lee ni devuelve telefono en
+// absoluto (el punto que lo hacia viajar, `encolarIntercambio`, fue eliminado de la
+// ruta). `ReunionParteContacto` solo lleva contactId/channelId: aunque la ruta cambie en
+// el futuro y esparza este resultado en un payload/log, no hay telefono que filtrar.
 
 /** Direccion de transporte de una parte: a quien notificar y por que canal. SENSIBLE. */
 export interface ReunionParteContacto {
@@ -130,8 +133,6 @@ export interface ReunionParteContacto {
   contactId: string;
   /** Canal preferente (opt_in) de la parte, si se resuelve. */
   channelId: string | null;
-  /** Telefono en claro de la parte. SENSIBLE: SOLO para el intercambio final. */
-  telefono: string | null;
 }
 
 /**
@@ -162,10 +163,16 @@ export type RequestReunionResult =
  *   - 'not_found' : no hay una solicitud pendiente para ese registrante.
  *   - 'rejected'  : el registrante rechazo; se cierra sin compartir. `buscador` dice
  *                   a quien avisar amablemente (SIN telefono).
- *   - 'exchanged' : AMBOS aceptaron; `exchange` lleva el contacto de cada parte para
- *                   la notificacion punto a punto. UNICO punto donde viaja el telefono.
+ *   - 'exchanged' : AMBOS aceptaron; `exchange` lleva el contacto (contactId/channelId,
+ *                   SIN telefono — FIX 3) de cada parte para la notificacion punto a
+ *                   punto.
  *   - 'accepted_waiting' : el registrante acepto pero (caso anomalo) el buscador ya no
  *                   figura como aceptado; no se intercambia. Defensa en profundidad.
+ *   - 'human_review' : el registrante acepto (su "si" QUEDA registrado) pero el estado
+ *                   ACTUAL de la persona esta fuera de la allow-list CONNECTABLE_ESTADOS
+ *                   (fallecida, caso ya resuelto, o desconocido/null): guardrail #3, jamas
+ *                   se declara el intercambio ni se auto-conecta. El caso cae a revision
+ *                   humana en vez de notificar "ambas partes aceptaron conectarse".
  */
 export type ReunionConsentResult =
   | { readonly outcome: "not_found" }
@@ -180,10 +187,39 @@ export type ReunionConsentResult =
       readonly buscador: ReunionParteContacto;
       readonly registrante: ReunionParteContacto;
     }
-  | { readonly outcome: "accepted_waiting"; readonly matchId: string };
+  | { readonly outcome: "accepted_waiting"; readonly matchId: string }
+  | { readonly outcome: "human_review"; readonly matchId: string };
 
 /** Decision del registrante ante la solicitud de reencuentro. */
 export type ReunionDecision = "aceptado" | "rechazado";
+
+/** Entrada de `findReunionCandidate`: el buscador (por contacto) + la persona elegida. */
+export interface FindReunionCandidateInput {
+  /** Contacto del buscador (resuelto desde su canal). SENSIBLE. */
+  buscadorContactId: string;
+  /** Persona candidata elegida por el buscador. */
+  personId: string;
+}
+
+/**
+ * Candidato de reencuentro Model B: el match correlacionado + el gate de menores,
+ * SIN mutar nada (a diferencia de `requestReunion`, que ademas escribe las columnas
+ * Modelo A `consentimiento_*`/`reunion_estado`). Lo usa `reunion-connect.ts` (backend)
+ * para resolver matchId + gate de menores antes de sus PROPIOS gates (estado) y de
+ * abrir una `consent_session` (Model B) — sin dejar un match Modelo A a medio mutar.
+ */
+export interface ReunionCandidate {
+  /** Match existente que une a este buscador con esta persona. */
+  matchId: string;
+  /**
+   * Gate de menores HISTORICO del reencuentro (mismo que `requestReunion`): edad<18 O
+   * fila en `minors`; edad NULL NO bloquea (comportamiento de produccion preservado,
+   * ver `isMinor` mas abajo). NO se endurece aqui.
+   */
+  isMinor: boolean;
+  /** Contacto del registrante (dueno de la persona), o null si la persona no tiene uno. */
+  registrantContactId: string | null;
+}
 
 function rowToMatch(row: MatchRow): Match {
   return {
@@ -266,10 +302,21 @@ export interface MatchRepo {
    * solicitud PENDIENTE: 'aceptado' o 'rechazado'. Correlaciona por el contacto del
    * registrante (person.contact_id) sobre los matches con consentimiento_registrante=
    * 'solicitado'. Si AMBOS quedan 'aceptado', marca reunion_estado='intercambiado' y
-   * devuelve el contacto de cada parte (con telefono) para la notificacion punto a
-   * punto. Si rechaza, marca 'rechazada' y devuelve a quien avisar (sin telefono).
+   * devuelve el contacto de cada parte (contactId/channelId, SIN telefono — FIX 3) para
+   * la notificacion punto a punto. Si rechaza, marca 'rechazada' y devuelve a quien
+   * avisar (sin telefono).
    */
   respondReunion(input: RespondReunionInput): Promise<ReunionConsentResult>;
+  /**
+   * REENCUENTRO Model B (kill del phone leak). Resuelve, SIN MUTAR nada, el match que
+   * une a este buscador con esta persona candidata (mismo criterio de correlacion que
+   * `requestReunion`) y el gate de menores HISTORICO del reencuentro. A diferencia de
+   * `requestReunion`, esta lectura NO escribe `consentimiento_*`/`reunion_estado`: el
+   * flujo Model B (reunion-connect.ts) abre su propia `consent_session` y no depende de
+   * esas columnas legado. Devuelve null si la persona no existe o no hay match
+   * correlacionado (ambos casos son 'not_found' para el llamador).
+   */
+  findReunionCandidate(input: FindReunionCandidateInput): Promise<ReunionCandidate | null>;
 }
 
 /** Entrada de `requestReunion`: el buscador (por contacto) elige una persona. */
@@ -393,26 +440,14 @@ export function createMatchRepo(client: DbClient): MatchRepo {
     return data?.id ?? null;
   }
 
-  /** Telefono en claro de un contacto, o null. SENSIBLE: solo para el intercambio final. */
-  async function readTelefono(contactId: string): Promise<string | null> {
-    const { data, error } = await client
-      .from("contacts")
-      .select("telefono")
-      .eq("id", contactId)
-      .maybeSingle<{ telefono: string | null }>();
-    if (error) {
-      throw new DbError(`No se pudo leer el contacto del reencuentro: ${error.message}`, error.code);
-    }
-    return data?.telefono ?? null;
-  }
-
-  /** Resuelve la direccion de transporte + telefono de una parte (para el intercambio). */
+  /**
+   * Resuelve la direccion de transporte de una parte (para el intercambio). FIX 3: ya
+   * NO lee telefono (antes via `readTelefono`/`contacts.telefono`): el intercambio legado
+   * solo necesita contactId/channelId para la notificacion segura.
+   */
   async function readParteContacto(contactId: string): Promise<ReunionParteContacto> {
-    const [channelId, telefono] = await Promise.all([
-      preferredChannelId(contactId),
-      readTelefono(contactId),
-    ]);
-    return { contactId, channelId, telefono };
+    const channelId = await preferredChannelId(contactId);
+    return { contactId, channelId };
   }
 
   return {
@@ -700,15 +735,22 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       // 1) Correlaciona la solicitud PENDIENTE de este registrante: el match con
       //    consentimiento_registrante='solicitado' cuya persona pertenece a su contacto.
       //    `persons!inner` filtra por persons.contact_id sin traerlo a la aplicacion.
-      //    Tomamos el mas reciente si hubiera varios.
+      //    Tomamos el mas reciente si hubiera varios. Tambien trae persons.estado (FIX 2,
+      //    guardrail #3): el estado ACTUAL de la persona, resuelto server-side, para
+      //    gatear el camino ACEPTAR mas abajo (una solicitud legada 'pendiente' no debe
+      //    completar el intercambio si la persona ya quedo fallecida/reunida/a_salvo).
       const { data, error } = await client
         .from("matches")
-        .select("id, consentimiento_buscador, persons!inner(contact_id)")
+        .select("id, consentimiento_buscador, persons!inner(contact_id, estado)")
         .eq("consentimiento_registrante", "solicitado")
         .eq("persons.contact_id", registranteContactId)
         .order("created_at", { ascending: false })
         .limit(1)
-        .maybeSingle<{ id: string; consentimiento_buscador: ConsentimientoEstado }>();
+        .maybeSingle<{
+          id: string;
+          consentimiento_buscador: ConsentimientoEstado;
+          persons: { estado: string | null };
+        }>();
       if (error) {
         throw new DbError(`No se pudo resolver la solicitud de reencuentro: ${error.message}`, error.code);
       }
@@ -747,9 +789,9 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       // 3) ACEPTACION del registrante. Marca su consentimiento de forma ATOMICA e
       //    IDEMPOTENTE: la UPDATE SOLO matchea si el registrante seguia en 'solicitado'.
       //    Dos /conectar concurrentes: solo el PRIMERO afecta una fila; el segundo
-      //    obtiene 0 filas y para aqui (no avanza al intercambio). Asi el telefono se
-      //    entrega UNA sola vez. Reusar la respuesta del primero seria 'exchanged', pero
-      //    como ya se proceso, el segundo no debe re-entregar: devolvemos accepted_waiting.
+      //    obtiene 0 filas y para aqui (no avanza al intercambio). Asi el intercambio se
+      //    completa UNA sola vez. Reusar la respuesta del primero seria 'exchanged', pero
+      //    como ya se proceso, el segundo no debe re-procesar: devolvemos accepted_waiting.
       const { data: accepted, error: accError } = await client
         .from("matches")
         .update({ consentimiento_registrante: "aceptado" })
@@ -770,11 +812,22 @@ export function createMatchRepo(client: DbClient): MatchRepo {
         return { outcome: "accepted_waiting", matchId };
       }
 
-      // 5) DOBLE SI: marca 'intercambiado' y resuelve el contacto de cada parte. Este
-      //    es el UNICO punto donde se leen los telefonos para compartirlos punto a punto.
+      // 4.5) GATE DE ESTADO (guardrail #3, FIX 2). Esta solicitud puede venir de ANTES
+      //    de la conversion Model B y llevar tiempo 'pendiente': el estado de la persona
+      //    pudo cambiar desde que se solicito (p.ej. quedo 'fallecida' o el caso se
+      //    resolvio por otra via). El "si" del registrante YA quedo registrado arriba
+      //    (paso 3): no se pierde. Pero JAMAS se declara el intercambio ni se entrega
+      //    contacto para un estado fuera de la allow-list; el caso cae a revision humana
+      //    en vez de auto-conectar (fail-closed: null/desconocido tambien bloquea).
+      if (!isConnectableEstado(data.persons.estado)) {
+        return { outcome: "human_review", matchId };
+      }
+
+      // 5) DOBLE SI: marca 'intercambiado' y resuelve el contacto de cada parte (SIN
+      //    telefono — FIX 3) para la notificacion punto a punto.
       //    GUARDA (carrera): la transicion a 'intercambiado' SOLO ocurre desde
       //    'pendiente'. Si otra llamada ya intercambio, .select devuelve vacio y NO
-      //    leemos telefonos ni los entregamos por segunda vez (entrega "exactamente una").
+      //    resolvemos el contacto otra vez (entrega "exactamente una").
       const { data: exchangedRows, error: exError } = await client
         .from("matches")
         .update({ reunion_estado: "intercambiado" })
@@ -786,7 +839,7 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       }
       if (exchangedRows === null || (Array.isArray(exchangedRows) && exchangedRows.length === 0)) {
         // El reencuentro ya no estaba 'pendiente' (otra llamada lo intercambio): NO
-        // leemos ni entregamos contacto otra vez. El telefono se entrego una sola vez.
+        // resolvemos el contacto otra vez. El intercambio se completo una sola vez.
         return { outcome: "accepted_waiting", matchId };
       }
 
@@ -796,11 +849,57 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       const [buscador, registrante] = await Promise.all([
         buscadorContactId !== null
           ? readParteContacto(buscadorContactId)
-          : Promise.resolve<ReunionParteContacto>({ contactId: "", channelId: null, telefono: null }),
+          : Promise.resolve<ReunionParteContacto>({ contactId: "", channelId: null }),
         readParteContacto(registranteContactId),
       ]);
 
       return { outcome: "exchanged", matchId, buscador, registrante };
+    },
+
+    async findReunionCandidate(
+      input: FindReunionCandidateInput,
+    ): Promise<ReunionCandidate | null> {
+      const { buscadorContactId, personId } = input;
+
+      // 1) Persona + gate de menores HISTORICO (mismo criterio que requestReunion, SIN
+      //    mutar nada). Sin persona no hay candidato.
+      const persona = await readPersonReunion(personId);
+      if (persona === null) return null;
+      const minor = await isMinor(personId, persona.edad);
+
+      // 2) Mismo criterio de correlacion que requestReunion (paso 2): el match cuya
+      //    search pertenece al contacto del buscador. Solo LECTURA: ninguna UPDATE.
+      //
+      //    GUARDA (un "NO" queda firme, restaurada de requestReunion/0006 linea ~708):
+      //    SOLO un match aun en su estado inicial ('inactiva') es candidato. Sin este
+      //    filtro, un reencuentro legado Model A ya 'rechazada' (el registrante dijo
+      //    que no), 'intercambiado' (ya conectado) o 'pendiente' (en curso) se devolveria
+      //    como candidato fresco y connectReunion abriria una consent_session NUEVA,
+      //    re-notificando a alguien que ya respondio (o que ya fue conectado). Un
+      //    reencuentro Model B nuevo nace 'inactiva' (DEFAULT del esquema) y Model B
+      //    jamas muta esta columna, asi que los candidatos nuevos no se ven afectados.
+      const { data, error } = await client
+        .from("matches")
+        .select("id, searches!inner(buscador_contact_id)")
+        .eq("person_id", personId)
+        .eq("searches.buscador_contact_id", buscadorContactId)
+        .eq("reunion_estado", "inactiva")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+      if (error) {
+        throw new DbError(
+          `No se pudo resolver el candidato del reencuentro: ${error.message}`,
+          error.code,
+        );
+      }
+      if (data === null) return null;
+
+      return {
+        matchId: data.id,
+        isMinor: minor,
+        registrantContactId: persona.contact_id,
+      };
     },
   };
 }
