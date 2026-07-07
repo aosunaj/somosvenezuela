@@ -292,13 +292,18 @@ describe("connectReunion — protección del 'no' (declined previo entre buscado
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 
-  it("candidato legado 'inactiva' con declined Model B previo NO reconecta (el guard de match.ts:886 no cubre Model B)", async () => {
-    // findReunionCandidate filtra por reunion_estado='inactiva' (Model A): un reencuentro
-    // Model B nace 'inactiva' y Model B NUNCA muta esa columna, así que un caso ya
-    // DECLINADO en Model B (consent_sessions.state='declined') sigue devolviéndose como
-    // candidato "fresco" — el guard de match.ts:886 NO lo cubre. La única defensa es
-    // findDeclinedBetween: aunque el candidato existe y el estado es conectable, el "no"
-    // previo debe suprimir la reconexión.
+  it("connectReunion con candidato 'inactiva' + declined Model B previo NO reconecta (findDeclinedBetween es la única defensa en el SERVICIO)", async () => {
+    // ALCANCE: este test prueba la lógica del SERVICIO connectReunion (que consulta
+    // findDeclinedBetween), NO la query SQL real de match.ts/migración 0009 — aquí
+    // findReunionCandidate es un FAKE (deps.matchRepo.findReunionCandidate), no la
+    // consulta real. La narrativa (por qué la defensa importa): findReunionCandidate
+    // filtra por reunion_estado='inactiva' (Model A); un reencuentro Model B nace
+    // 'inactiva' y Model B NUNCA muta esa columna, así que un caso ya DECLINADO en
+    // Model B (consent_sessions.state='declined') seguiría devolviéndose como
+    // candidato "fresco" si la query real se comportara así — el guard de
+    // reunion_estado no lo cubriría. La única defensa MODELADA aquí es
+    // findDeclinedBetween: aunque el candidato (fake) existe y el estado es
+    // conectable, el "no" previo debe suprimir la reconexión.
     const deps = makeDeps({
       candidate: { matchId: MATCH_ID, isMinor: false, registrantContactId: REGISTRANTE_CONTACT_ID },
       registrantEstado: "desaparecida",
