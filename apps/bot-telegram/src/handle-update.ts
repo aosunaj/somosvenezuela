@@ -928,9 +928,10 @@ async function executeEffect(
     case "report_rescatado": {
       try {
         // El BUSCADOR reporta haber encontrado a una persona YA REGISTRADA (Fase D,
-        // rama "lo encontré"). Reusa el mismo POST /rescatado del comando retirado
-        // /reportar_rescatado. Sin searchId: el backend enruta a revision humana
-        // (operator_queue) por diseno. Sin dato de contacto (guardrail #1).
+        // rama "lo encontré"). Reusa el mismo POST /rescatado. El backend resuelve al
+        // DUENO desde la persona y AUTO-CONECTA por consentimiento bilateral + relay
+        // (Model B), sin telefono, cuando el caso es seguro (outcome 'queued'); un caso
+        // gateado va a human_review/operator_queue. Sin dato de contacto (guardrail #1).
         const status = await backend.reportRescatado(effect.personId, channel);
         return { type: "report_rescatado", status };
       } catch {

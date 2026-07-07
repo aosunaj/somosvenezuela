@@ -74,6 +74,9 @@ function makeFakeClient(
     let selectedColumns: string[] | null = null;
     // FIX 3: true si la consulta filtra `.not('person_id', 'is', null)` (solo personas).
     let notPersonIdNull = false;
+    // Gap 7: true si la consulta filtra `.not('search_id', 'is', null)` (excluye las
+    // conexiones de persona encontrada, que nacen con search_id null).
+    let notSearchIdNull = false;
     // Precondiciones eq (mas alla de id) acumuladas para la UPDATE con guarda.
     const updateEqFilters: Record<string, unknown> = {};
 
@@ -158,11 +161,14 @@ function makeFakeClient(
       // NULL para que `.returns()` excluya (como haria la BD) un match sin person_id.
       not: (column: string, op: string) => {
         if (column === "person_id" && op === "is") notPersonIdNull = true;
+        if (column === "search_id" && op === "is") notSearchIdNull = true;
         return builder;
       },
       returns: () => {
-        const excluded =
-          notPersonIdNull && matchRow !== null && (matchRow as MatchRow).person_id === null;
+        const row = matchRow as MatchRow | null;
+        const excludedByPerson = notPersonIdNull && row !== null && row.person_id === null;
+        const excludedBySearch = notSearchIdNull && row !== null && row.search_id === null;
+        const excluded = excludedByPerson || excludedBySearch;
         return Promise.resolve({ data: matchRow && !excluded ? [matchRow] : [], error: null });
       },
       single: () => {
@@ -347,6 +353,26 @@ describe("matchRepo.listPendingWithContext", () => {
 
     expect(result).toHaveLength(1);
     expect(result[0]?.candidate?.nombre).toBe("Persona Sintetica");
+  });
+
+  // Gap 7: la conexion de PERSONA encontrada (rama "encontre a esta persona") crea un
+  // match con person_id SET pero search_id null (sin busqueda formal), y su unica puerta
+  // es el consentimiento bilateral — NO un operador. Como person_id NO es null, el filtro
+  // FIX 3 no lo excluye; hace falta excluir tambien por search_id null. Sin esto, cada
+  // conexion de persona encontrada se acumularia en la cola del operador sin poder cerrarse.
+  it("una conexion de persona encontrada (person_id set, search_id null) NO aparece en la cola de revision", async () => {
+    const finderConnectRow: MatchRow = {
+      ...baseMatchRow,
+      search_id: null,
+      person_id: PERSON_ID,
+      pet_id: null,
+      metodo: "exacto",
+    };
+    const repo = createMatchRepo(makeFakeClient(finderConnectRow, emptyCapture()));
+
+    const result = await repo.listPendingWithContext();
+
+    expect(result).toHaveLength(0);
   });
 });
 

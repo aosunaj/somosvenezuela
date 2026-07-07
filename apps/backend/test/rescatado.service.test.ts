@@ -1,367 +1,373 @@
-import { describe, expect, it } from "vitest";
-import type { NotificationRepo } from "db";
+import { describe, expect, it, vi } from "vitest";
 import type {
   RescatadoInput,
   RescatadoDeps,
 } from "../src/services/rescatado.js";
 import { reportRescatado } from "../src/services/rescatado.js";
 
-// Tests de reportRescatado (Slice D).
-// Strict TDD — estos tests se escriben ANTES de la implementacion (RED).
+// Tests de reportRescatado (rama ENCONTRADOR de PERSONA, "encontre a esta persona").
 //
-// PRIVACIDAD: ningun mensaje expone PII. channel_id son UUIDs internos.
-// GUARDRAIL #2: menor → revision humana (nunca a_salvo automatico).
-// GUARDRAIL #4: a_salvo NUNCA automatico — solo notifica; no modifica estado.
+// El servicio conecta a quien ENCONTRO a una persona registrada (el buscador/finder)
+// con QUIEN LA REGISTRO (el registrante/dueno) de forma AUTOMATICA y sin telefono:
+// resuelve al dueno desde la persona, abre una consent_session, PRE-ACEPTA al finder y
+// notifica SOLO al dueno con un codigo de consulta (sin PII). El dueno responde
+// /aceptar o /rechazar. Espeja el Model B de mascotas (connectFoundPet).
+//
+// GATES OBLIGATORIOS (van a human_review, NUNCA auto-conectan):
+//   - registrante (persona encontrada) menor.
+//   - buscador (finder) menor, o su contact_id no se resuelve (fail-closed).
+//   - registrante con estado 'fallecida'.
+//
+// PRIVACIDAD (guardrail #1): ningun mensaje expone PII. channel_id son UUIDs internos.
+// GUARDRAIL #4: a_salvo NUNCA automatico — el servicio solo abre consent y notifica.
+// Datos SINTETICOS.
 
-const SYNTH_REGISTRANT_CHANNEL = "bbbbbbbb-0000-4000-8000-000000000002";
-const SYNTH_PERSON_ID = "cccccccc-0000-4000-8000-000000000003";
-const SYNTH_SEARCH_ID = "dddddddd-0000-4000-8000-000000000004";
-const SYNTH_CONSENT_ID = "eeeeeeee-0000-4000-8000-000000000005";
-const SYNTH_SEARCHER_CHANNEL = "aaaaaaaa-0000-4000-8000-000000000001";
-// FIX (PR 6): contact_id del buscador — diferente del channel_id (SYNTH_SEARCHER_CHANNEL)
-const SYNTH_SEARCHER_CONTACT_ID = "ffffffff-0000-4000-8000-000000000006";
+const PERSON_ID = "cccccccc-0000-4000-8000-000000000003";
+const FINDER_CHANNEL_ID = "aaaaaaaa-0000-4000-8000-000000000001";
+const FINDER_CONTACT_ID = "ffffffff-0000-4000-8000-000000000006";
+const OWNER_CONTACT_ID = "c0000000-0000-4000-8000-000000000001";
+const OWNER_CHANNEL_ID = "bbbbbbbb-0000-4000-8000-000000000002";
+const MATCH_ID = "a0000000-0000-4000-8000-000000000009";
+const CONSENT_ID = "eeeeeeee-0000-4000-8000-000000000005";
 
-interface CreatedNotification {
-  channel_id: string;
-  tipo: string;
-  payload: Record<string, unknown>;
+interface Overrides {
+  registrantIsMinor?: boolean;
+  searcherIsMinor?: boolean;
+  /** Estado del registrante que devuelve el fake personRepo.getEstadoById (default no-fallecida). */
+  registrantEstado?: string | null;
+  ownerContactId?: string | null;
+  ownerChannelId?: string | null;
+  pendingBetween?: { consentId: string } | null;
+  throwOn?: "match" | "consent" | "accept" | "notify";
 }
 
-function makeFakeNotificationRepo(): NotificationRepo & {
-  created: CreatedNotification[];
-} {
-  const created: CreatedNotification[] = [];
-  return {
-    created,
-    async create(input) {
-      created.push({
-        channel_id: input.channel_id,
-        tipo: input.tipo,
-        payload: input.payload as Record<string, unknown>,
-      });
-    },
-    async listPending() {
-      return [];
-    },
-    async markSent() {},
-    async markFailed() {},
-  };
-}
+/** Deps con spies; overrides para forzar cada rama del contrato. */
+function makeDeps(overrides: Overrides = {}): RescatadoDeps {
+  const ownerContactId =
+    overrides.ownerContactId === undefined ? OWNER_CONTACT_ID : overrides.ownerContactId;
+  const ownerChannelId =
+    overrides.ownerChannelId === undefined ? OWNER_CHANNEL_ID : overrides.ownerChannelId;
 
-function makeBaseDeps(overrides: Partial<RescatadoDeps> = {}): RescatadoDeps {
+  // Estado del registrante resuelto server-side (getEstadoById). Default 'desaparecida'
+  // (no fallecida) para que el camino feliz auto-conecte.
+  const registrantEstado =
+    overrides.registrantEstado === undefined ? "desaparecida" : overrides.registrantEstado;
+
   return {
     personRepo: {
-      async isMinorById(_id) {
-        return false;
-      },
+      isMinorById: vi.fn().mockResolvedValue(overrides.registrantIsMinor ?? false),
+      getEstadoById: vi.fn().mockResolvedValue(registrantEstado),
     },
     searchRepo: {
-      async isMinorByContactId(_id) {
-        return false;
-      },
+      isMinorByContactId: vi.fn().mockResolvedValue(overrides.searcherIsMinor ?? false),
+    },
+    secureDeleteRepo: {
+      getPersonContactId: vi.fn().mockResolvedValue(ownerContactId),
+    },
+    channelLinkRepo: {
+      findChannelIdByContact: vi.fn().mockResolvedValue(ownerChannelId),
+    },
+    matchRepo: {
+      create: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "match") throw new Error("db caido (sintetico)");
+        return { id: MATCH_ID };
+      }),
     },
     consentRepo: {
-      async openConsentSession(_input) {
-        return SYNTH_CONSENT_ID;
-      },
-      async acceptConsent(_id, _party) {
+      findPendingBetween: vi.fn().mockResolvedValue(overrides.pendingBetween ?? null),
+      openConsentSession: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "consent") throw new Error("db caido (sintetico)");
+        return CONSENT_ID;
+      }),
+      acceptConsent: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "accept") throw new Error("db caido (sintetico)");
         return "accepted_one";
-      },
-      async closeRelaysAndDeleteContact(_id) {
-        return [];
-      },
-      async anonymizeAuditContact(_id) {},
+      }),
+      markConsentExpired: vi.fn().mockResolvedValue(undefined),
     },
-    notificationRepo: makeFakeNotificationRepo(),
-    ...overrides,
-  };
+    notificationRepo: {
+      create: vi.fn().mockImplementation(async () => {
+        if (overrides.throwOn === "notify") throw new Error("db caido (sintetico)");
+        return { id: "n-1" };
+      }),
+    },
+  } as unknown as RescatadoDeps;
 }
 
 function makeInput(overrides: Partial<RescatadoInput> = {}): RescatadoInput {
   return {
-    personId: SYNTH_PERSON_ID,
-    searchId: SYNTH_SEARCH_ID,
-    registrantChannelId: SYNTH_REGISTRANT_CHANNEL,
-    searcherChannelId: SYNTH_SEARCHER_CHANNEL,
-    // Por defecto el buscador resuelve a un contacto ADULTO positivo. El gate A1
-    // (sin contact_id → human_review) se prueba explicitamente abajo con undefined.
-    searcherContactId: SYNTH_SEARCHER_CONTACT_ID,
+    personId: PERSON_ID,
+    searcherChannelId: FINDER_CHANNEL_ID,
+    // Por defecto el buscador resuelve a un contacto ADULTO positivo distinto del dueno.
+    searcherContactId: FINDER_CONTACT_ID,
     ...overrides,
   };
 }
 
-// ── Flujo normal ─────────────────────────────────────────────────────────────
+/** Spy tipado de un metodo de deps. */
+function spy(fn: unknown): ReturnType<typeof vi.fn> {
+  return fn as ReturnType<typeof vi.fn>;
+}
 
-describe("reportRescatado — flujo normal (adulto, activa)", () => {
-  it("notifica al REGISTRANTE (quien registro la persona), no al buscador activo", async () => {
-    const notifRepo = makeFakeNotificationRepo();
-    const deps = makeBaseDeps({ notificationRepo: notifRepo });
+// ── Camino feliz: auto-conexion ──────────────────────────────────────────────
+
+describe("reportRescatado — auto-conexion (adulto, vivo, dueno en canal)", () => {
+  it("crea el match (person_id, search_id null), abre consent, pre-acepta al finder y notifica al dueno", async () => {
+    const deps = makeDeps();
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("queued");
+    expect(result.consentSessionId).toBe(CONSENT_ID);
+
+    // Match con person_id y search_id null → NO cae en la cola de revision (gap 7).
+    expect(deps.matchRepo.create).toHaveBeenCalledWith({
+      person_id: PERSON_ID,
+      search_id: null,
+      score: 1,
+      metodo: "exacto",
+    });
+
+    // Consent abierto con el finder como searcher y el dueno como registrante.
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalledWith({
+      matchId: MATCH_ID,
+      searcherChannelId: FINDER_CHANNEL_ID,
+      registrantChannelId: OWNER_CHANNEL_ID,
+    });
+
+    // PRE-ACEPTA al finder (searcher): solo el DUENO debera /aceptar.
+    expect(deps.consentRepo.acceptConsent).toHaveBeenCalledWith(CONSENT_ID, "searcher");
+
+    // Notifica SOLO al dueno, alta prioridad.
+    expect(deps.notificationRepo.create).toHaveBeenCalledTimes(1);
+    const notif = spy(deps.notificationRepo.create).mock.calls[0][0];
+    expect(notif.channel_id).toBe(OWNER_CHANNEL_ID);
+    expect(notif.prioridad).toBe("alta");
+  });
+
+  it("el payload al dueno lleva el codigo de consulta y NINGUNA PII (sin telefono)", async () => {
+    const deps = makeDeps();
 
     await reportRescatado(deps, makeInput());
 
-    const registrantNotifs = notifRepo.created.filter(
-      (n) => n.channel_id === SYNTH_REGISTRANT_CHANNEL,
-    );
-    expect(registrantNotifs).toHaveLength(1);
-    // El buscador activo NO recibe notificacion directa del rescatado
-    const searcherNotifs = notifRepo.created.filter(
-      (n) => n.channel_id === SYNTH_SEARCHER_CHANNEL,
-    );
-    expect(searcherNotifs).toHaveLength(0);
+    const notif = spy(deps.notificationRepo.create).mock.calls[0][0];
+    const mensaje = String((notif.payload as { mensaje: string }).mensaje);
+    // Lleva el codigo de consulta (consent_id).
+    expect(mensaje).toContain(CONSENT_ID);
+    // NO expone telefono ni contact_id de ninguna parte.
+    expect(mensaje.toLowerCase()).not.toContain("telefono");
+    expect(mensaje).not.toContain(FINDER_CONTACT_ID);
+    expect(mensaje).not.toContain(OWNER_CONTACT_ID);
+    // Fuera del codigo de consulta (un UUID), no hay una secuencia larga de digitos con
+    // pinta de telefono. Quitamos el UUID primero para no falsear el chequeo con sus digitos.
+    const sinCodigo = mensaje.replace(CONSENT_ID, "");
+    expect(sinCodigo).not.toMatch(/\+?\d{7,}/);
   });
 
-  it("el mensaje al registrante NO contiene PII de contacto", async () => {
-    const notifRepo = makeFakeNotificationRepo();
-    const deps = makeBaseDeps({ notificationRepo: notifRepo });
+  it("registrante con estado 'encontrada_viva' tambien auto-conecta (allow-list)", async () => {
+    const deps = makeDeps({ registrantEstado: "encontrada_viva" });
 
-    await reportRescatado(deps, makeInput());
-
-    const n = notifRepo.created.find(
-      (x) => x.channel_id === SYNTH_REGISTRANT_CHANNEL,
-    );
-    expect(n).toBeDefined();
-    const msg = (n?.payload as { mensaje?: string })?.mensaje ?? "";
-    // No debe contener UUIDs de canal ni IDs de persona en texto
-    expect(msg).not.toContain(SYNTH_SEARCHER_CHANNEL);
-    expect(msg).not.toContain(SYNTH_REGISTRANT_CHANNEL);
-  });
-
-  it("devuelve outcome='queued' (encola, nunca cambia estado automaticamente)", async () => {
-    const deps = makeBaseDeps();
-    const result = await reportRescatado(deps, makeInput());
-    expect(result.outcome).toBe("queued");
-  });
-
-  it("NO establece estado a_salvo automaticamente (guardrail #4)", async () => {
-    const deps = makeBaseDeps();
-    const result = await reportRescatado(deps, makeInput());
-    // outcome nunca puede ser 'a_salvo_set' ni similar
-    expect(result.outcome).not.toContain("a_salvo");
-  });
-
-  it("abre consent_session y devuelve consentSessionId para intercambio bilateral", async () => {
-    const deps = makeBaseDeps();
     const result = await reportRescatado(deps, makeInput());
 
     expect(result.outcome).toBe("queued");
-    expect(result.consentSessionId).toBe(SYNTH_CONSENT_ID);
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
   });
-});
 
-// ── Menor o fallecida → revision humana ──────────────────────────────────────
-
-describe("reportRescatado — menor o fallecida → revision humana", () => {
-  it("registrante menor → outcome='human_review'; NO notifica al registrante directamente", async () => {
-    const notifRepo = makeFakeNotificationRepo();
-    const deps = makeBaseDeps({
-      personRepo: {
-        async isMinorById(_id) {
-          return true;
-        },
-      },
-      notificationRepo: notifRepo,
-    });
+  it("registrante con estado 'encontrada_herida' tambien auto-conecta (allow-list)", async () => {
+    const deps = makeDeps({ registrantEstado: "encontrada_herida" });
 
     const result = await reportRescatado(deps, makeInput());
-    expect(result.outcome).toBe("human_review");
-    // El operador gestiona — no notificar directamente al registrante
-    const registrantNotifs = notifRepo.created.filter(
-      (n) => n.channel_id === SYNTH_REGISTRANT_CHANNEL,
-    );
-    expect(registrantNotifs).toHaveLength(0);
-  });
 
-  it("busqueda marcada es_menor (via isMinorByContactId con searcherContactId) → outcome='human_review'", async () => {
-    // FIX (PR 6): debe pasarse searcherContactId real; el servicio lo pasa a isMinorByContactId.
-    const deps = makeBaseDeps({
-      searchRepo: {
-        async isMinorByContactId(_id) {
-          return true;
-        },
-      },
-    });
-
-    // Provide a searcherContactId so the service can perform the minor check.
-    const result = await reportRescatado(deps, makeInput({ searcherContactId: SYNTH_SEARCHER_CONTACT_ID }));
-    expect(result.outcome).toBe("human_review");
-  });
-
-  it("registrante con estado fallecida → outcome='human_review'", async () => {
-    const deps = makeBaseDeps();
-    const input = makeInput({ registrantEstado: "fallecida" });
-
-    const result = await reportRescatado(deps, input);
-    expect(result.outcome).toBe("human_review");
-  });
-});
-
-// ── Guard de carrera con consentimiento pendiente ────────────────────────────
-
-describe("reportRescatado — guard de carrera con consent pendiente", () => {
-  it("con existingConsentId → NO abre otro consent_session", async () => {
-    let openConsentCalled = 0;
-    const deps = makeBaseDeps({
-      consentRepo: {
-        async openConsentSession(_input) {
-          openConsentCalled++;
-          return SYNTH_CONSENT_ID;
-        },
-        async acceptConsent(_id, _party) {
-          return "accepted_one";
-        },
-        async closeRelaysAndDeleteContact(_id) {
-          return [];
-        },
-        async anonymizeAuditContact(_id) {},
-      },
-    });
-
-    await reportRescatado(deps, makeInput({ existingConsentId: SYNTH_CONSENT_ID }));
-    expect(openConsentCalled).toBe(0);
-  });
-
-  it("con existingConsentId → outcome='consent_pending'", async () => {
-    const deps = makeBaseDeps();
-    const result = await reportRescatado(
-      deps,
-      makeInput({ existingConsentId: SYNTH_CONSENT_ID }),
-    );
-    expect(result.outcome).toBe("consent_pending");
-  });
-
-  it("sin existingConsentId → abre consent y outcome='queued'", async () => {
-    let openConsentCalled = 0;
-    const deps = makeBaseDeps({
-      consentRepo: {
-        async openConsentSession(_input) {
-          openConsentCalled++;
-          return SYNTH_CONSENT_ID;
-        },
-        async acceptConsent(_id, _party) {
-          return "accepted_one";
-        },
-        async closeRelaysAndDeleteContact(_id) {
-          return [];
-        },
-        async anonymizeAuditContact(_id) {},
-      },
-    });
-
-    const result = await reportRescatado(deps, makeInput());
-    expect(openConsentCalled).toBe(1);
     expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
   });
 });
 
-// ── Reportante no localizable ─────────────────────────────────────────────────
+// ── Gates obligatorios → human_review (NUNCA auto-conecta) ────────────────────
 
-describe("reportRescatado — registrante no localizable", () => {
-  it("sin registrantChannelId → outcome='operator_queue'", async () => {
-    const deps = makeBaseDeps();
-    const input = makeInput({ registrantChannelId: undefined });
+describe("reportRescatado — gates obligatorios (human_review, sin consent)", () => {
+  it("registrante menor → human_review; NO abre consent ni crea match", async () => {
+    const deps = makeDeps({ registrantIsMinor: true });
 
-    const result = await reportRescatado(deps, input);
-    expect(result.outcome).toBe("operator_queue");
-  });
-});
+    const result = await reportRescatado(deps, makeInput());
 
-// ── Fix gate menor: usa buscador_contact_id real (PR 6, judgment-r3) ─────────
-
-describe("reportRescatado — gate menor con buscador_contact_id real", () => {
-  it("[TDD-RED] isMinorByContactId se llama con searcherContactId (no channelId)", async () => {
-    // El fix: RescatadoInput debe aceptar searcherContactId opcional.
-    // Si se provee, se usa para isMinorByContactId. Si no, comportamiento conservador.
-    const calledWith: string[] = [];
-    const deps = makeBaseDeps({
-      searchRepo: {
-        async isMinorByContactId(id) {
-          calledWith.push(id);
-          return false;
-        },
-      },
-    });
-
-    const input = makeInput({ searcherContactId: SYNTH_SEARCHER_CONTACT_ID });
-    await reportRescatado(deps, input);
-
-    // MUST be called with the contact id, NOT the channel id
-    expect(calledWith).toContain(SYNTH_SEARCHER_CONTACT_ID);
-    expect(calledWith).not.toContain(SYNTH_SEARCHER_CHANNEL);
-  });
-
-  it("sin searcherContactId → human_review (gate A1 conservador, NO queued)", async () => {
-    // Precondicion explicita: el lado buscador NO se resuelve a un adulto positivo
-    // (searcherContactId ausente). Antes esto OMITIA el chequeo y seguia a queued
-    // (agujero en el guardrail de menores). Ahora gatea conservadoramente a humano.
-    const deps = makeBaseDeps();
-    const input = makeInput({ searcherContactId: undefined });
-    const result = await reportRescatado(deps, input);
     expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 
-  it("sin searcherContactId → NUNCA llega a abrir consent_session (no queued)", async () => {
-    // El gate dispara antes de openConsentSession: confirma que no se encola.
-    let openConsentCalled = 0;
-    const deps = makeBaseDeps({
-      consentRepo: {
-        async openConsentSession(_input) {
-          openConsentCalled++;
-          return SYNTH_CONSENT_ID;
-        },
-        async acceptConsent(_id, _party) {
-          return "accepted_one";
-        },
-        async closeRelaysAndDeleteContact(_id) {
-          return [];
-        },
-        async anonymizeAuditContact(_id) {},
-      },
-    });
+  it("buscador menor → human_review; NO abre consent", async () => {
+    const deps = makeDeps({ searcherIsMinor: true });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+  });
+
+  it("buscador con contact_id sin resolver (undefined) → human_review; NO abre consent (fail-closed)", async () => {
+    const deps = makeDeps();
+
     const result = await reportRescatado(deps, makeInput({ searcherContactId: undefined }));
+
     expect(result.outcome).toBe("human_review");
-    expect(openConsentCalled).toBe(0);
+    expect(deps.searchRepo.isMinorByContactId).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
   });
 
-  it("con searcherContactId de un ADULTO positivo → sigue al flujo normal (queued)", async () => {
-    // Precondicion explicita: el buscador resuelve a un adulto (isMinorByContactId=false).
-    const deps = makeBaseDeps({
-      searchRepo: {
-        async isMinorByContactId(_id) {
-          return false;
-        },
-      },
-    });
-    const result = await reportRescatado(
-      deps,
-      makeInput({ searcherContactId: SYNTH_SEARCHER_CONTACT_ID }),
-    );
+  it("registrante fallecida (estado resuelto server-side) → human_review; NO abre consent, NO crea match, NO notifica", async () => {
+    // El estado se resuelve DENTRO del servicio via personRepo.getEstadoById, no viene
+    // en el input: aunque el caller (bot) solo mande { personId, channel }, el gate dispara.
+    const deps = makeDeps({ registrantEstado: "fallecida" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    // El estado se resolvio server-side desde la persona.
+    expect(deps.personRepo.getEstadoById).toHaveBeenCalledWith(PERSON_ID);
+    // Un fallecido JAMAS auto-conecta: sin match, sin consent, sin notificacion al dueno.
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("el gate de menor va ANTES que el de fallecida (menor tiene prioridad)", async () => {
+    const deps = makeDeps({ registrantIsMinor: true, registrantEstado: "fallecida" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.personRepo.isMinorById).toHaveBeenCalled();
+    // El gate de menor corta ANTES de resolver el estado.
+    expect(deps.personRepo.getEstadoById).not.toHaveBeenCalled();
+  });
+
+  it("registrante reunida (caso ya resuelto) → human_review; NO abre consent, NO crea match, NO notifica", async () => {
+    // Allow-list fail-closed: un caso 'reunida' ya esta cerrado, no debe re-auto-conectar
+    // ni re-notificar a una familia cuyo caso ya se resolvio.
+    const deps = makeDeps({ registrantEstado: "reunida" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("registrante a_salvo (caso ya resuelto) → human_review; NO abre consent, NO crea match, NO notifica", async () => {
+    // Mismo razonamiento que 'reunida': 'a_salvo' es un caso ya resuelto (guardrail #4).
+    const deps = makeDeps({ registrantEstado: "a_salvo" });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("estado null (persona no encontrada) → human_review; NO abre consent, NO crea match, NO notifica (fail-closed)", async () => {
+    // Allow-list fail-closed: cualquier estado no reconocido (incluido null) va a
+    // revision humana, nunca auto-conecta.
+    const deps = makeDeps({ registrantEstado: null });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("human_review");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+// ── Dueno no localizable → operator_queue ────────────────────────────────────
+
+describe("reportRescatado — dueno no localizable (operator_queue, sin consent)", () => {
+  it("la persona no tiene contacto dueno (getPersonContactId null) → operator_queue", async () => {
+    const deps = makeDeps({ ownerContactId: null });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("operator_queue");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("el dueno no tiene canal opt_in (findChannelIdByContact null) → operator_queue", async () => {
+    const deps = makeDeps({ ownerChannelId: null });
+
+    const result = await reportRescatado(deps, makeInput());
+
+    expect(result.outcome).toBe("operator_queue");
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+  });
+});
+
+// ── Auto-conexion consigo mismo → operator_queue ─────────────────────────────
+
+describe("reportRescatado — self-connect (finder == dueno)", () => {
+  it("si el buscador es el mismo dueno de la persona → operator_queue; NO crea match ni consent", async () => {
+    // El contacto resuelto del dueno coincide con el contacto del buscador.
+    const deps = makeDeps({ ownerContactId: FINDER_CONTACT_ID });
+
+    const result = await reportRescatado(deps, makeInput({ searcherContactId: FINDER_CONTACT_ID }));
+
+    expect(result.outcome).toBe("operator_queue");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+// ── Idempotencia / anti-spam ─────────────────────────────────────────────────
+
+describe("reportRescatado — idempotencia (consent pendiente ya abierto)", () => {
+  it("si ya hay una consent_session pendiente entre finder y dueno → queued sin duplicar ni re-notificar", async () => {
+    const deps = makeDeps({ pendingBetween: { consentId: CONSENT_ID } });
+
+    const result = await reportRescatado(deps, makeInput());
+
     expect(result.outcome).toBe("queued");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 });
 
-describe("reportRescatado — orden de guards (M1): menor antes que fallecida", () => {
-  it("registrante menor Y fallecida → human_review por MENOR (gate de menor primero)", async () => {
-    // Ambos guards llevan a human_review, pero el de menor debe evaluarse primero.
-    // Verificamos que isMinorById se consulta (no se corta antes por fallecida).
-    let minorChecked = false;
-    const deps = makeBaseDeps({
-      personRepo: {
-        async isMinorById(_id) {
-          minorChecked = true;
-          return true;
-        },
-      },
-    });
-    const result = await reportRescatado(
-      deps,
-      makeInput({ registrantEstado: "fallecida" }),
-    );
-    expect(result.outcome).toBe("human_review");
-    expect(minorChecked).toBe(true);
+// ── Anti-huerfano: fallo tras abrir el consent ───────────────────────────────
+//
+// Si algo falla DESPUES de abrir el consent (pre-accept o notify), la sesion quedaria
+// PENDIENTE y huerfana: el anti-spam (findPendingBetween) suprimiria para siempre el
+// aviso al dueno. Debemos EXPIRARLA para que el reintento vuelva a avisar. El error se
+// propaga (lo captura el bot -> mensaje "reintenta"), nunca cuelga a la persona.
+
+describe("reportRescatado — anti-huerfano (expira la sesion si algo falla tras abrirla)", () => {
+  it("si el pre-accept del finder lanza → expira la consent_session y propaga", async () => {
+    const deps = makeDeps({ throwOn: "accept" });
+
+    await expect(reportRescatado(deps, makeInput())).rejects.toThrow();
+    expect(deps.consentRepo.markConsentExpired).toHaveBeenCalledWith(CONSENT_ID);
+  });
+
+  it("si la notificacion al dueno lanza → expira la consent_session y propaga", async () => {
+    const deps = makeDeps({ throwOn: "notify" });
+
+    await expect(reportRescatado(deps, makeInput())).rejects.toThrow();
+    expect(deps.consentRepo.markConsentExpired).toHaveBeenCalledWith(CONSENT_ID);
+  });
+
+  it("si falla ANTES de abrir el consent (crear match) → propaga y NO expira (no hay huerfano)", async () => {
+    const deps = makeDeps({ throwOn: "match" });
+
+    await expect(reportRescatado(deps, makeInput())).rejects.toThrow();
+    expect(deps.consentRepo.markConsentExpired).not.toHaveBeenCalled();
   });
 });
 
-// ── assertEstadoASalvoValido como gate ────────────────────────────────────────
+// ── assertEstadoASalvoValido como gate de dominio (guardrail #4) ──────────────
 
 describe("assertEstadoASalvoValido gate (core rule verification)", () => {
   it("intentar a_salvo sin verificacion → GuardrailError", async () => {
