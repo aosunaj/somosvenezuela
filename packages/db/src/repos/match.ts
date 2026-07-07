@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { esMenor } from "core";
+import { esMenor, isConnectableEstado } from "core";
 import type { PublicPerson } from "core";
 import type { DbClient } from "../client.js";
 import { DbError } from "../errors.js";
@@ -166,6 +166,11 @@ export type RequestReunionResult =
  *                   la notificacion punto a punto. UNICO punto donde viaja el telefono.
  *   - 'accepted_waiting' : el registrante acepto pero (caso anomalo) el buscador ya no
  *                   figura como aceptado; no se intercambia. Defensa en profundidad.
+ *   - 'human_review' : el registrante acepto (su "si" QUEDA registrado) pero el estado
+ *                   ACTUAL de la persona esta fuera de la allow-list CONNECTABLE_ESTADOS
+ *                   (fallecida, caso ya resuelto, o desconocido/null): guardrail #3, jamas
+ *                   se declara el intercambio ni se auto-conecta. El caso cae a revision
+ *                   humana en vez de notificar "ambas partes aceptaron conectarse".
  */
 export type ReunionConsentResult =
   | { readonly outcome: "not_found" }
@@ -180,7 +185,8 @@ export type ReunionConsentResult =
       readonly buscador: ReunionParteContacto;
       readonly registrante: ReunionParteContacto;
     }
-  | { readonly outcome: "accepted_waiting"; readonly matchId: string };
+  | { readonly outcome: "accepted_waiting"; readonly matchId: string }
+  | { readonly outcome: "human_review"; readonly matchId: string };
 
 /** Decision del registrante ante la solicitud de reencuentro. */
 export type ReunionDecision = "aceptado" | "rechazado";
@@ -738,15 +744,22 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       // 1) Correlaciona la solicitud PENDIENTE de este registrante: el match con
       //    consentimiento_registrante='solicitado' cuya persona pertenece a su contacto.
       //    `persons!inner` filtra por persons.contact_id sin traerlo a la aplicacion.
-      //    Tomamos el mas reciente si hubiera varios.
+      //    Tomamos el mas reciente si hubiera varios. Tambien trae persons.estado (FIX 2,
+      //    guardrail #3): el estado ACTUAL de la persona, resuelto server-side, para
+      //    gatear el camino ACEPTAR mas abajo (una solicitud legada 'pendiente' no debe
+      //    completar el intercambio si la persona ya quedo fallecida/reunida/a_salvo).
       const { data, error } = await client
         .from("matches")
-        .select("id, consentimiento_buscador, persons!inner(contact_id)")
+        .select("id, consentimiento_buscador, persons!inner(contact_id, estado)")
         .eq("consentimiento_registrante", "solicitado")
         .eq("persons.contact_id", registranteContactId)
         .order("created_at", { ascending: false })
         .limit(1)
-        .maybeSingle<{ id: string; consentimiento_buscador: ConsentimientoEstado }>();
+        .maybeSingle<{
+          id: string;
+          consentimiento_buscador: ConsentimientoEstado;
+          persons: { estado: string | null };
+        }>();
       if (error) {
         throw new DbError(`No se pudo resolver la solicitud de reencuentro: ${error.message}`, error.code);
       }
@@ -806,6 +819,17 @@ export function createMatchRepo(client: DbClient): MatchRepo {
       //    'aceptado'. Si por cualquier anomalia no lo esta, NO compartimos contacto.
       if (data.consentimiento_buscador !== "aceptado") {
         return { outcome: "accepted_waiting", matchId };
+      }
+
+      // 4.5) GATE DE ESTADO (guardrail #3, FIX 2). Esta solicitud puede venir de ANTES
+      //    de la conversion Model B y llevar tiempo 'pendiente': el estado de la persona
+      //    pudo cambiar desde que se solicito (p.ej. quedo 'fallecida' o el caso se
+      //    resolvio por otra via). El "si" del registrante YA quedo registrado arriba
+      //    (paso 3): no se pierde. Pero JAMAS se declara el intercambio ni se entrega
+      //    contacto para un estado fuera de la allow-list; el caso cae a revision humana
+      //    en vez de auto-conectar (fail-closed: null/desconocido tambien bloquea).
+      if (!isConnectableEstado(data.persons.estado)) {
+        return { outcome: "human_review", matchId };
       }
 
       // 5) DOBLE SI: marca 'intercambiado' y resuelve el contacto de cada parte. Este

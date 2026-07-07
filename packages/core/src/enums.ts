@@ -43,3 +43,22 @@ export type PlataformaCanal = z.infer<typeof plataformaCanalSchema>;
 export const DEFAULT_ESTADO: EstadoPersona = "desaparecida";
 export const DEFAULT_VERIFICACION: EstadoVerificacion = "sin_verificar";
 export const DEFAULT_FUENTE: FuenteDato = "propia";
+
+/**
+ * Allow-list (fail-closed) de estados desde los que una persona PUEDE auto-conectarse
+ * con quien la busca: activamente desaparecida o recien encontrada, aun sin resolver.
+ * Cualquier otro estado (resuelto: 'reunida'/'a_salvo'; fallecido: 'fallecida',
+ * guardrail #3) o desconocido/null SIEMPRE va a revision humana, nunca auto-conecta.
+ * Fuente unica de verdad, reusada por reunion-connect.ts, rescatado.ts y
+ * match.ts (respondReunion): no duplicar este set en cada servicio.
+ */
+export const CONNECTABLE_ESTADOS: ReadonlySet<EstadoPersona> = new Set([
+  "desaparecida",
+  "encontrada_viva",
+  "encontrada_herida",
+]);
+
+/** Fail-closed: null/desconocido/fuera de la allow-list -> false (siempre human_review). */
+export function isConnectableEstado(estado: string | null | undefined): boolean {
+  return estado != null && CONNECTABLE_ESTADOS.has(estado as EstadoPersona);
+}

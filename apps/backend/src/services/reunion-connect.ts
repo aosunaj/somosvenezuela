@@ -1,3 +1,4 @@
+import { isConnectableEstado } from "core";
 import type { ChannelLinkRepo, ConsentRepo, MatchRepo, NotificationRepo, PersonRepo } from "db";
 
 // Servicio de CONEXION de reencuentro persona<->persona (conversion Model A -> Model B).
@@ -18,9 +19,10 @@ import type { ChannelLinkRepo, ConsentRepo, MatchRepo, NotificationRepo, PersonR
 //      produccion hoy: edad<18 O fila en `minors`; edad NULL NO bloquea). NO se
 //      endurece aqui (ver ReunionCandidate.isMinor en packages/db/repos/match.ts).
 //   2. GATE DE ESTADO (guardrail #3): la persona buscada debe estar en la allow-list
-//      CONNECTABLE_ESTADOS. Cualquier otro valor (resuelto: 'reunida'/'a_salvo';
-//      fallecido: 'fallecida'; o desconocido/null) va a revision humana, NUNCA
-//      auto-conecta.
+//      CONNECTABLE_ESTADOS (core, fuente unica de verdad, reusada tambien por
+//      rescatado.ts y match.ts/respondReunion). Cualquier otro valor (resuelto:
+//      'reunida'/'a_salvo'; fallecido: 'fallecida'; o desconocido/null) va a revision
+//      humana, NUNCA auto-conecta.
 //
 // Fuera de esos gates: se AUTO-CONECTA por consentimiento bilateral + relay, igual que
 // rescatado/pet-reunion. El consentimiento del buscador es SINCRONO (esta en
@@ -29,19 +31,6 @@ import type { ChannelLinkRepo, ConsentRepo, MatchRepo, NotificationRepo, PersonR
 //
 // PRIVACIDAD (guardrail #1): ningun payload contiene PII (telefono, chat_id real). Al
 // registrante solo le llega el consent_id (codigo de consulta).
-
-/**
- * Allow-list (fail-closed) de estados desde los que una persona buscada PUEDE
- * auto-conectarse con quien la busca: activamente desaparecida o recien encontrada,
- * todavia sin resolver. Cualquier otro valor (resuelto: 'reunida'/'a_salvo'; fallecido:
- * 'fallecida', guardrail #3; o desconocido/null) va SIEMPRE a human_review, nunca
- * auto-conecta. Identica a la de rescatado.ts (Model B ya probado).
- */
-const CONNECTABLE_ESTADOS: ReadonlySet<string> = new Set([
-  "desaparecida",
-  "encontrada_viva",
-  "encontrada_herida",
-]);
 
 export type ReunionConnectOutcome =
   | "queued"
@@ -115,7 +104,7 @@ export async function connectReunion(
 
   // ── Gate 2: estado de la persona fuera de la allow-list (nunca auto-conecta). ──
   const estado = await deps.personRepo.getEstadoById(input.personId);
-  if (estado === null || !CONNECTABLE_ESTADOS.has(estado)) {
+  if (!isConnectableEstado(estado)) {
     return { outcome: "human_review" };
   }
 
