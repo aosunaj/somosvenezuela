@@ -162,11 +162,15 @@ export async function buildApp(
     aliveMessagesRepo: deps.aliveMessagesRepo,
     serviceToken: deps.serviceToken,
   });
-  // Reencuentro con consentimiento bilateral (Capa 2: reunir familias). El contacto
-  // SOLO se comparte tras el doble «si»; el caso de menor no se conecta automaticamente.
+  // Reencuentro persona<->persona (Capa 2: reunir familias). Model B (sin telefono):
+  // /reunion/request delega en services/reunion-connect.ts (gate de menores + gate de
+  // estado, guardrail #3) y abre consent_session + relay, igual que rescatado/mascotas.
+  // personRepo/consentRepo son las MISMAS instancias que usa /rescatado.
   registerReunionRoutes(app, {
     channelLinkRepo: deps.channelLinkRepo,
     matchRepo: deps.matchRepo,
+    personRepo: deps.personRepo,
+    consentRepo: deps.consentRepo,
     notificationRepo: deps.notificationRepo,
   });
   // Consentimiento bilateral Model B (consent_sessions / relay_sessions).
