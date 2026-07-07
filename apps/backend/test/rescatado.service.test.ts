@@ -360,15 +360,40 @@ describe("reportRescatado — protección del 'no' (declined previo entre finder
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 
-  it("iniciador = ex-registrante que reabre (roles invertidos), findDeclinedBetween=null → abre consent normalmente y notifica", async () => {
-    // El declinante reabre por acción afirmativa propia: en el nuevo flujo él es el
-    // searcher, así que la búsqueda direccional searcher→registrant NO encuentra la fila
-    // declinada anterior (que era searcher_original→él). El fake devuelve null por defecto.
-    const deps = makeDeps({ declinedBetween: null });
+  it("iniciador = ex-registrante que reabre (roles REALMENTE invertidos) → findDeclinedBetween(nuevo par)=null, abre consent normalmente y notifica", async () => {
+    // Modela la direccionalidad REAL de la política del owner ("el que dijo NO puede
+    // reabrir"): existe una fila declined en la dirección ORIGINAL (searcher=FINDER,
+    // registrant=OWNER, el dueño rechazó a este finder). Ahora el EX-REGISTRANTE (OWNER)
+    // es quien INICIA un nuevo reporte: pasa a ser el searcher, y el ex-finder pasa a ser
+    // el registrant/dueño de ESTE reporte (roles invertidos de verdad, no solo de nombre).
+    // El fake findDeclinedBetween respeta el par de argumentos real: solo devuelve la
+    // fila para el orden ORIGINAL (FINDER, OWNER); para el orden invertido (OWNER,
+    // FINDER) devuelve null. Esto demuestra que la protección es direccional: con roles
+    // invertidos, el consent SÍ se abre y SÍ se notifica.
+    const deps = makeDeps({
+      // El "dueño" resuelto para ESTE reporte es el ex-finder (roles invertidos).
+      ownerContactId: FINDER_CONTACT_ID,
+      ownerChannelId: FINDER_CHANNEL_ID,
+    });
+    deps.consentRepo.findDeclinedBetween = vi
+      .fn()
+      .mockImplementation(async (searcherChannelId: string, registrantChannelId: string) => {
+        if (searcherChannelId === FINDER_CHANNEL_ID && registrantChannelId === OWNER_CHANNEL_ID) {
+          return { consentId: CONSENT_ID };
+        }
+        return null;
+      });
 
-    const result = await reportRescatado(deps, makeInput());
+    const result = await reportRescatado(
+      deps,
+      makeInput({ searcherChannelId: OWNER_CHANNEL_ID, searcherContactId: OWNER_CONTACT_ID }),
+    );
 
     expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.findDeclinedBetween).toHaveBeenCalledWith(
+      OWNER_CHANNEL_ID,
+      FINDER_CHANNEL_ID,
+    );
     expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
     expect(deps.notificationRepo.create).toHaveBeenCalledTimes(1);
   });
