@@ -107,9 +107,20 @@ function makeFakeClient(model: Model, capture: Capture): DbClient {
       if (relation === "persons") return model.person;
       if (relation === "minors") return model.isMinorRow ? { id: "minor-row" } : null;
       if (relation === "matches") {
-        // requestReunion: select('id, searches!inner(...)') -> el match existe o no.
+        // requestReunion / findReunionCandidate: select('id, searches!inner(...)').
         if (selected.includes("searches!inner")) {
-          return model.matchExists ? { id: MATCH_ID } : null;
+          if (!model.matchExists) return null;
+          // FIX 1: findReunionCandidate anade `.eq('reunion_estado', 'inactiva')` (un
+          // "NO" del registrante, o cualquier reencuentro ya en curso/cerrado, queda
+          // firme: no se reabre). requestReunion NO filtra por esta columna en su
+          // SELECT (solo en su UPDATE), asi que el filtro solo aplica si esta presente.
+          if (
+            "reunion_estado" in filters &&
+            filters["reunion_estado"] !== model.matchState.reunion_estado
+          ) {
+            return null;
+          }
+          return { id: MATCH_ID };
         }
         // respondReunion: select('id, consentimiento_buscador, persons!inner(...)')
         //   filtrado por consentimiento_registrante='solicitado'. Solo resuelve si el
@@ -492,7 +503,15 @@ describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
 
   it("persona menor por EDAD -> isMinor true, sin mutar el match", async () => {
     const capture = emptyCapture();
-    const model = baseModel({ person: { edad: 15, contact_id: REGISTRANTE_CONTACT } });
+    // Match FRESCO ('inactiva'): un candidato Model B real nace asi (ver FIX 1 abajo).
+    const model = baseModel({
+      person: { edad: 15, contact_id: REGISTRANTE_CONTACT },
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
     const repo = createMatchRepo(makeFakeClient(model, capture));
 
     const res = await repo.findReunionCandidate({
@@ -511,7 +530,14 @@ describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
 
   it("persona menor por FILA en minors -> isMinor true", async () => {
     const capture = emptyCapture();
-    const model = baseModel({ isMinorRow: true });
+    const model = baseModel({
+      isMinorRow: true,
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
     const repo = createMatchRepo(makeFakeClient(model, capture));
 
     const res = await repo.findReunionCandidate({
@@ -525,7 +551,14 @@ describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
 
   it("adulto con match existente -> candidato sin telefono ni mutacion", async () => {
     const capture = emptyCapture();
-    const model = baseModel();
+    // Match FRESCO ('inactiva'): un candidato Model B real nace asi (ver FIX 1 abajo).
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
     const repo = createMatchRepo(makeFakeClient(model, capture));
 
     const res = await repo.findReunionCandidate({
@@ -545,7 +578,14 @@ describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
   });
 
   it("edad NULL no bloquea (comportamiento HISTORICO preservado, no lo endurecemos)", async () => {
-    const model = baseModel({ person: { edad: null, contact_id: REGISTRANTE_CONTACT } });
+    const model = baseModel({
+      person: { edad: null, contact_id: REGISTRANTE_CONTACT },
+      matchState: {
+        consentimiento_buscador: "sin_solicitar",
+        consentimiento_registrante: "sin_solicitar",
+        reunion_estado: "inactiva",
+      },
+    });
     const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
 
     const res = await repo.findReunionCandidate({
@@ -554,5 +594,64 @@ describe("matchRepo.findReunionCandidate (Model B, solo lectura)", () => {
     });
 
     expect(res?.isMinor).toBe(false);
+  });
+
+  // ── FIX 1 (HIGH, "un NO queda firme"): findReunionCandidate NO debe reabrir un
+  // reencuentro legado Model A que ya salio de su estado inicial ('inactiva'). Sin
+  // este guard, un match ya 'rechazada'/'intercambiado'/'pendiente' se devolveria
+  // como candidato y connectReunion abriria una consent_session NUEVA, re-notificando
+  // a un registrante que YA dijo que no (o que ya fue conectado).
+  it("match ya 'rechazada' (legado Model A) -> null, NO reabre un NO firme", async () => {
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "aceptado",
+        consentimiento_registrante: "rechazado",
+        reunion_estado: "rechazada",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toBeNull();
+  });
+
+  it("match ya 'intercambiado' (legado Model A) -> null, NO reabre un caso ya conectado", async () => {
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "aceptado",
+        consentimiento_registrante: "aceptado",
+        reunion_estado: "intercambiado",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toBeNull();
+  });
+
+  it("match ya 'pendiente' (legado Model A en curso) -> null, no abre un segundo camino en paralelo", async () => {
+    const model = baseModel({
+      matchState: {
+        consentimiento_buscador: "aceptado",
+        consentimiento_registrante: "solicitado",
+        reunion_estado: "pendiente",
+      },
+    });
+    const repo = createMatchRepo(makeFakeClient(model, emptyCapture()));
+
+    const res = await repo.findReunionCandidate({
+      buscadorContactId: BUSCADOR_CONTACT,
+      personId: PERSON_ID,
+    });
+
+    expect(res).toBeNull();
   });
 });
