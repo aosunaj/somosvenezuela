@@ -390,6 +390,15 @@ export const REUNION_REQUEST_FAILED =
   "No pudimos iniciar la conexion ahora mismo. Es posible que el sistema recien este " +
   "arrancando: espera un momento e intentalo de nuevo, por favor.";
 
+/**
+ * Respuesta cuando el estado de la persona (p. ej. fallecida, o un caso ya resuelto)
+ * impide la auto-conexion (Model B, guardrail #3): el caso va SIEMPRE a revision
+ * humana. Honesto: no promete que la conexion se completara sola ni cuando.
+ */
+export const REUNION_HUMAN_REVIEW =
+  "Este caso necesita revision de nuestro equipo antes de conectar a las partes. " +
+  "Gracias por tu paciencia y por confiar en SomosVenezuela.";
+
 // ── Busqueda de mascotas ─────────────────────────────────────────────────────
 
 export const SEARCH_PET_ASK_QUERY =

@@ -10,6 +10,7 @@ import {
   type PetDraft,
   type RegisterDraft,
   type Reply,
+  type RequestReunionResult,
   type SearchDraft,
   type StepResult,
 } from "./state.js";
@@ -693,12 +694,16 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
     }
     // Resultado de la SOLICITUD de reencuentro: mensaje calido segun el estado.
     if (state.step === "requesting" && input.result.type === "request_reunion") {
-      const message =
-        input.result.status === "requested"
-          ? M.REUNION_REQUESTED
-          : input.result.status === "minor"
-            ? M.REUNION_MINOR_BLOCKED
-            : M.REUNION_REQUEST_FAILED;
+      const REUNION_REQUEST_MESSAGES: Record<
+        RequestReunionResult["status"],
+        string
+      > = {
+        requested: M.REUNION_REQUESTED,
+        minor: M.REUNION_MINOR_BLOCKED,
+        human_review: M.REUNION_HUMAN_REVIEW,
+        failed: M.REUNION_REQUEST_FAILED,
+      };
+      const message = REUNION_REQUEST_MESSAGES[input.result.status];
       return result(initialState, [reply(message), M.mainMenuReply(M.WELCOME)]);
     }
     // Resultado del REPORTE "lo encontré" (Fase D): mensaje calido segun el estado.

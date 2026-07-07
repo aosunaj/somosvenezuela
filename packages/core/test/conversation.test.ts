@@ -975,6 +975,20 @@ describe("flujo reencuentro (buscador elige)", () => {
     expect(joinReplies(done).toLowerCase()).toContain("no pudimos");
   });
 
+  it("resultado 'human_review' (estado no conectable, p. ej. fallecida) deriva a revision humana sin prometer auto-conexion", () => {
+    const choosing = untilChoosing();
+    const requesting = step(choosing.state, text("1"));
+    const done = step(requesting.state, {
+      kind: "effect_result",
+      result: { type: "request_reunion", status: "human_review" },
+    });
+    expect(done.state).toEqual({ flow: "idle" });
+    const txt = joinReplies(done).toLowerCase();
+    expect(txt).toContain("revision");
+    // Nunca revela telefono ni promete conexion automatica.
+    expect(serializeAll(done)).not.toContain("telefono");
+  });
+
   it("texto mientras espera el resultado (requesting) se ignora sin responder", () => {
     const choosing = untilChoosing();
     const requesting = step(choosing.state, text("1"));
