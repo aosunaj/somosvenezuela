@@ -24,7 +24,12 @@ services:
     plan: free
     rootDir: .
     buildCommand: pnpm install --frozen-lockfile && pnpm -r build
-    startCommand: pnpm --filter backend start
+    # Aplica migraciones pendientes ANTES de arrancar. El ledger schema_migrations
+    # las hace idempotentes (las ya aplicadas se saltan); si una falla, el arranque
+    # falla en vez de servir contra un esquema incompleto. SOLO el backend (dueño del
+    # esquema) migra; los bots NO. Render free no tiene preDeployCommand, por eso va
+    # en el startCommand. Requiere DATABASE_URL (abajo).
+    startCommand: pnpm --filter db migrate && pnpm --filter backend start
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -33,6 +38,13 @@ services:
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Cadena de conexion Postgres DIRECTA de Supabase
+      # (postgresql://postgres:<password>@db.<ref>.supabase.co:5432/postgres),
+      # necesaria SOLO para el runner de migraciones del startCommand: supabase-js
+      # (SUPABASE_URL) no ejecuta DDL. Usar la "Direct connection" de Supabase, NO el
+      # pooler de 6543. Secreto: nunca se commitea.
+      - key: DATABASE_URL
         sync: false
       # Secreto compartido para endpoints internos (DELETE, matches/*, notifications/*).
       # DEBE ser el MISMO valor que el del bot de WhatsApp.

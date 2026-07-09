@@ -189,8 +189,12 @@ describe("mapModelAToConsentFields — idempotency", () => {
 // The following behaviors are enforced in SQL (0009_migrate_reunion_to_consent.sql)
 // and CANNOT be tested without a live DB, but are documented here for traceability:
 //
-// 1. IDEMPOTENCY (ON CONFLICT DO NOTHING on migrated_from_match_unique):
-//    Running the SQL twice produces the same rows, no duplicates.
+// 1. IDEMPOTENCY (NOT EXISTS guard on consent_sessions.match_id):
+//    Running the SQL twice produces the same rows, no duplicates. There is NO
+//    permanent UNIQUE(match_id) constraint on purpose — the runtime legitimately
+//    creates a new consent per match after an expiry, which such a constraint
+//    would break (unique_violation). The INSERT's `and not exists (...)` gives
+//    safe re-runs without restricting runtime behavior.
 //
 // 2. OMISSION CASES (INNER JOINs skip silently):
 //    - search_id IS NULL or search was deleted → row skipped.

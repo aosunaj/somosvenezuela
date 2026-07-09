@@ -11,9 +11,13 @@
 -- Esta migración es SOLO lectura del Modelo A + escritura en B.
 -- NO toca ni borra columnas de A (la deprecación de A es un paso posterior).
 --
--- IDEMPOTENCIA: ON CONFLICT DO NOTHING en el INSERT garantiza que re-ejecutar
--- esta migración no duplica consent_sessions. La UNIQUE sobre match_id
--- (constraint migrated_from_match_unique) es la guarda adicional.
+-- IDEMPOTENCIA: el INSERT filtra con NOT EXISTS (no reinserta si ya existe una
+-- consent_session para el match), así re-ejecutar esta migración no duplica.
+-- NO se usa una constraint UNIQUE(match_id): sería un invariante PERMANENTE que
+-- rompe el runtime. openConsentSession (packages/db/src/repos/consent.ts) crea un
+-- consent nuevo tras una EXPIRACIÓN legítima —los guards findPendingBetween /
+-- findDeclinedBetween solo ven 'pending' y 'declined', no 'expired'—, de modo que
+-- una UNIQUE(match_id) daría unique_violation (23505) y tumbaría la reunión.
 --
 -- DECISIÓN DE DISEÑO — 'intercambiado' sin relay_session:
 --   Las reuniones con reunion_estado='intercambiado' del Modelo A ya compartieron
@@ -41,19 +45,11 @@
 --   con información completa del Modelo A). El sweep no las toca porque
 --   'both_accepted' y 'declined' no son estados 'pending'.
 
--- ── Constraint de idempotencia ────────────────────────────────────────────
--- Garantiza que no puede haber dos consent_sessions para el mismo match_id
--- migrado desde el Modelo A. Si la constraint ya existe (re-run), el bloque
--- DO captura el error sin abortar.
-do $$ begin
-  alter table public.consent_sessions
-    add constraint migrated_from_match_unique unique (match_id);
-exception when duplicate_object then null; end $$;
-
-comment on constraint migrated_from_match_unique on public.consent_sessions is
-  'Idempotencia de la migración 0009: exactamente una consent_session por match_id migrado desde el Modelo A.';
-
 -- ── INSERT principal ──────────────────────────────────────────────────────
+-- Idempotencia por NOT EXISTS (ver cabecera): NO se añade UNIQUE(match_id).
+-- El runtime permite legítimamente más de una consent_session por match a lo
+-- largo del tiempo (una nueva tras la EXPIRACIÓN de la anterior); imponer un
+-- único-por-match como constraint permanente rompería ese reintento.
 -- Transfiere cada match con reunion_estado <> 'inactiva' a consent_sessions.
 -- Las filas sin contact_id resolvible (buscador o registrante) se omiten
 -- mediante los JOIN INNER (no LEFT JOIN): si algún JOIN falla, la fila no
@@ -135,9 +131,12 @@ where m.reunion_estado in ('pendiente', 'intercambiado', 'rechazada')
   -- Guardar coherencia: no migrar filas sin pet_id válido que deberían ser
   -- revisadas por el equipo (matches de mascotas no usan el mismo flujo).
   and m.pet_id is null
-
-on conflict (match_id) do nothing;
--- ON CONFLICT sobre la constraint migrated_from_match_unique: re-runs seguros.
+  -- IDEMPOTENCIA (re-runs seguros) SIN constraint de runtime: no reinsertar si ya
+  -- existe una consent_session para este match (de un run previo o del propio
+  -- runtime tras el corte). Reemplaza al viejo UNIQUE(match_id) + ON CONFLICT.
+  and not exists (
+    select 1 from public.consent_sessions cs where cs.match_id = m.id
+  );
 
 -- ── Nota de verificación post-corte ───────────────────────────────────────
 -- Después de ejecutar esta migración en el corte, verificar:
