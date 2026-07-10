@@ -248,6 +248,11 @@ interface FakeBackendOptions {
    * consentId + createdAt. Ignorada si el outcome no es 'ambiguous'.
    */
   readonly consentByChannelPending?: readonly PendingConsentSummary[];
+  /**
+   * MEDIUM fix: si true, el resultado 'ambiguous' incluye `truncated: true` (la lista
+   * llegó al tope del backend). Ignorada si el outcome no es 'ambiguous'.
+   */
+  readonly consentByChannelTruncated?: boolean;
   /** Si true, `acceptConsentByChannel`/`rejectConsentByChannel` lanzan (caer al Model A). */
   readonly failConsentByChannel?: boolean;
   /**
@@ -455,7 +460,11 @@ export class FakeBackend implements BackendClient {
   #consentByChannelResult(): ConsentByChannelResult {
     const outcome = this.#opts.consentByChannelOutcome ?? "none";
     if (outcome === "ambiguous") {
-      return { outcome, pending: this.#opts.consentByChannelPending ?? [] };
+      return {
+        outcome,
+        pending: this.#opts.consentByChannelPending ?? [],
+        truncated: this.#opts.consentByChannelTruncated ?? false,
+      };
     }
     return { outcome };
   }

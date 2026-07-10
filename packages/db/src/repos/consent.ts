@@ -39,6 +39,26 @@ export type ConsentSessionState =
 /** Resultado de la llamada a accept_consent_and_open_relay. */
 export type ConsentRpcResult = "both_accepted" | "accepted_one" | "no_op";
 
+/**
+ * Resultado de declineConsent: espeja ConsentRpcResult para que el servicio trate
+ * accept/decline de forma simetrica.
+ *   - 'declined' : la fila ESTABA 'pending' y el UPDATE la terminó de verdad.
+ *   - 'no_op'    : la fila YA NO estaba 'pending' (ya declinada/aceptada/expirada) —
+ *                  el UPDATE no afectó ninguna fila. Evita que un botón de rechazo
+ *                  viejo (LOW-2) corrompa una sesión ya 'both_accepted' con relay
+ *                  activo (BLOCKER: ver declineConsent).
+ */
+export type DeclineConsentResult = "declined" | "no_op";
+
+/**
+ * Tope de filas de findAllPendingByRegistrantChannel (FIX MEDIUM). Sin cota, un
+ * terremoto con N buscadores reportando al mismo dueño generaría N botones inline
+ * sin límite (riesgo de exceder límites de la API de Telegram / UX degradada). 20 es
+ * un tope holgado para un teclado inline legible; las MÁS ANTIGUAS (las que más
+ * llevan esperando) se muestran primero (orden ASC).
+ */
+export const FIND_ALL_PENDING_LIMIT = 20;
+
 /** Fila devuelta por close_relays_and_delete_contact (RETURNS TABLE). */
 export interface CloseRelayRow {
   relay_id: string;
@@ -174,8 +194,19 @@ export interface ConsentRepo {
    * una parte queda firme y durable. Sin esto la fila seguiría 'pending' y
    * findPendingByRegistrantChannel la volvería a ofrecer a un /aceptar posterior,
    * reconectando con la parte que fue rechazada.
+   *
+   * BLOCKER corregido: el UPDATE lleva `AND state='pending'` (espeja la guarda de
+   * accept_consent_and_open_relay). Sin esta guarda, un botón de rechazo VIEJO
+   * (LOW-2, `csnt:rej:<id>`) tocado DESPUÉS de que la sesión ya avanzó a
+   * 'both_accepted' (relay activo) la flipeaba a 'declined' sin tocar el relay:
+   * dejaba el relay activo pero la fila declinada, notificaba un rechazo FALSO al
+   * otro lado, y `findDeclinedBetween` bloqueaba el par para siempre (viola #28).
+   *
+   * @returns 'declined' si la fila SÍ estaba 'pending' y el UPDATE la afectó;
+   *   'no_op' si ya no estaba 'pending' (ninguna fila afectada) — idempotente, el
+   *   llamador NO debe notificar ni auditar como si hubiera declinado de verdad.
    */
-  declineConsent(consentId: string): Promise<void>;
+  declineConsent(consentId: string): Promise<DeclineConsentResult>;
 
   /**
    * Devuelve los channel_id (searcher/registrant) de la consent_session dada, o null
@@ -213,9 +244,12 @@ export interface ConsentRepo {
    * SELECT id, created_at FROM consent_sessions
    *   WHERE registrant_channel_id = channelId
    *     AND state = 'pending' AND registrant_accepted = false
-   *   ORDER BY created_at ASC.
+   *   ORDER BY created_at ASC
+   *   LIMIT FIND_ALL_PENDING_LIMIT.
    *
-   * Devuelve cada una como PendingConsentDetail (id + createdAt); nunca PII.
+   * Devuelve cada una como PendingConsentDetail (id + createdAt); nunca PII. Tope
+   * FIND_ALL_PENDING_LIMIT (MEDIUM fix): sin cota, el teclado inline del bot
+   * (consentChoiceKeyboard) generaría un botón por cada pending sin límite.
    */
   findAllPendingByRegistrantChannel(channelId: string): Promise<PendingConsentDetail[]>;
 
@@ -403,19 +437,30 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
       }
     },
 
-    async declineConsent(consentId: string): Promise<void> {
-      // UPDATE consent_sessions SET state='declined' WHERE id=consentId
-      const { error } = await (client
+    async declineConsent(consentId: string): Promise<DeclineConsentResult> {
+      // UPDATE consent_sessions SET state='declined'
+      // WHERE id=consentId AND state='pending'
+      //
+      // El filtro `state='pending'` es la guarda del BLOCKER: sin él, un decline
+      // sobre una fila que ya avanzó (p. ej. 'both_accepted' con relay activo)
+      // la corrompería igual. `.select("id")` (solo tras `.update()`) hace que
+      // Supabase devuelva las filas REALMENTE afectadas por el UPDATE; si viene
+      // vacío, el filtro `state='pending'` no matcheó nada → no_op.
+      const { data, error } = await (client
         .from("consent_sessions")
         .update({ state: CONSENT_SESSION_STATES.DECLINED })
-        .eq("id", consentId) as unknown as Promise<{
-        data: null;
+        .eq("id", consentId)
+        .eq("state", CONSENT_SESSION_STATES.PENDING)
+        .select("id") as unknown as Promise<{
+        data: Array<{ id: string }> | null;
         error: { message: string; code?: string } | null;
       }>);
 
       if (error) {
         throw new DbError(`declineConsent falló: ${error.message}`, error.code);
       }
+
+      return (data?.length ?? 0) > 0 ? "declined" : "no_op";
     },
 
     async getConsentParties(consentId: string): Promise<ConsentParties | null> {
@@ -481,15 +526,17 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
       // ORDER BY created_at ASC
       //
       // Mismos filtros que findPendingByRegistrantChannel; la diferencia es que NO
-      // colapsa a una (sin .limit(1).maybeSingle()): devuelve todas para que el dueño
-      // elija cuál resolver (LOW-2). Orden ASC → label estable "Solicitud 1, 2, ...".
+      // colapsa a una (sin .maybeSingle()): devuelve todas (hasta el tope) para que el
+      // dueño elija cuál resolver (LOW-2). Orden ASC → label estable "Solicitud 1, 2, ...".
+      // LIMIT FIND_ALL_PENDING_LIMIT (MEDIUM fix): cota dura al tamaño del teclado inline.
       const { data, error } = await (client
         .from("consent_sessions")
         .select("id, created_at")
         .eq("registrant_channel_id", channelId)
         .eq("state", CONSENT_SESSION_STATES.PENDING)
         .eq("registrant_accepted", false)
-        .order("created_at", { ascending: true }) as unknown as Promise<{
+        .order("created_at", { ascending: true })
+        .limit(FIND_ALL_PENDING_LIMIT) as unknown as Promise<{
         data: Array<{ id: string; created_at: string }> | null;
         error: { message: string; code?: string } | null;
       }>);

@@ -371,6 +371,9 @@ export class HttpBackendClient implements BackendClient {
     pending: z
       .array(z.object({ consentId: z.string(), createdAt: z.string() }))
       .optional(),
+    // MEDIUM fix: solo presente (true) cuando la lista llegó al tope del backend
+    // (FIND_ALL_PENDING_LIMIT) — hay más pendientes que las mostradas.
+    truncated: z.boolean().optional(),
   });
 
   async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult> {
@@ -406,9 +409,9 @@ export class HttpBackendClient implements BackendClient {
       const json: unknown = await res.json();
       const parsed = HttpBackendClient.#consentByChannelResponseSchema.safeParse(json);
       if (!parsed.success) return { outcome: "none" };
-      const { outcome, pending } = parsed.data;
+      const { outcome, pending, truncated } = parsed.data;
       if (outcome === "ambiguous") {
-        return { outcome, pending: pending ?? [] };
+        return { outcome, pending: pending ?? [], truncated: truncated ?? false };
       }
       return { outcome };
     } catch {

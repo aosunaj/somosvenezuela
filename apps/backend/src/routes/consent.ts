@@ -3,7 +3,7 @@ import { plataformaCanalSchema } from "core";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import type { AppDeps } from "../deps.js";
-import type { ConsentParty } from "db";
+import { FIND_ALL_PENDING_LIMIT, type ConsentParty } from "db";
 import { respondConsent, RESPOND_CONSENT_OUTCOME } from "../services/consent.js";
 import { sweepExpiredConsents } from "../services/sweep.js";
 import { apiError } from "../errors.js";
@@ -127,6 +127,12 @@ const respondByChannelResponseSchema = z
     outcome: z.enum(["relay_opened", "waiting", "declined", "none", "ambiguous"]),
     // Solo presente cuando outcome === 'ambiguous'.
     pending: z.array(pendingConsentRefSchema).optional(),
+    // MEDIUM fix: solo presente cuando outcome === 'ambiguous' Y la lista llegó al tope
+    // FIND_ALL_PENDING_LIMIT de findAllPendingByRegistrantChannel — señal explícita de
+    // que hay MÁS solicitudes que las mostradas (el dueño no ve todas). El backend es la
+    // única fuente de verdad del tope (evita duplicar el número mágico en el bot); sin
+    // PII, es solo un booleano.
+    truncated: z.boolean().optional(),
   })
   .strict();
 
@@ -265,12 +271,19 @@ export function registerConsentRoutes(app: FastifyInstance, deps: AppDeps): void
       //     rechazar la equivocada violaría "un 'no' es final" (#28). Devolvemos la lista
       //     SIN PII (solo consentId + createdAt) tanto para aceptar como para rechazar.
       if (pendingList.length > 1) {
+        // MEDIUM fix: la query en sí está topada a FIND_ALL_PENDING_LIMIT, así que
+        // llegar exactamente a esa cantidad es la señal de que probablemente hay MÁS
+        // pendientes sin mostrar. Solo se incluye `truncated` cuando es true (igual que
+        // `pending`, que solo viaja con 'ambiguous'): mantiene el contrato mínimo y el
+        // bot añade el aviso cálido sin PII solo cuando corresponde.
+        const truncated = pendingList.length >= FIND_ALL_PENDING_LIMIT;
         return reply.code(200).send({
           outcome: "ambiguous",
           pending: pendingList.map((p) => ({
             consentId: p.consentId,
             createdAt: p.createdAt,
           })),
+          ...(truncated ? { truncated: true } : {}),
         });
       }
 

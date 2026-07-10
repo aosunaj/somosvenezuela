@@ -119,6 +119,13 @@ export interface ConsentByChannelResult {
   readonly outcome: ConsentByChannelOutcome;
   /** Solo presente cuando outcome === 'ambiguous'. */
   readonly pending?: readonly PendingConsentSummary[];
+  /**
+   * MEDIUM fix: solo presente (y en true) cuando outcome === 'ambiguous' y la lista
+   * llegó al tope del backend (FIND_ALL_PENDING_LIMIT en db/repos/consent.ts) — hay
+   * MÁS solicitudes pendientes que las mostradas en el teclado inline. El adaptador
+   * añade un aviso cálido sin PII cuando es true.
+   */
+  readonly truncated?: boolean;
 }
 
 /**

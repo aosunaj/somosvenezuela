@@ -182,6 +182,12 @@ const CONSENT_AMBIGUOUS_REJECT =
 const CONSENT_RESOLVED_IDEMPOTENT =
   "Esa solicitud ya fue atendida o ya no esta disponible. Si necesitas algo mas, escribe /ayuda.";
 
+// MEDIUM fix: cuando el backend indica `truncated` (la lista llego al tope
+// FIND_ALL_PENDING_LIMIT), avisamos que hay MAS solicitudes de las que se muestran.
+// Sin PII (guardrail #1): ningun numero exacto de solicitudes ni datos de las mismas.
+const CONSENT_AMBIGUOUS_TRUNCATED_NOTE =
+  "\n\nTienes mas solicitudes ademas de estas; por ahora te mostramos las mas antiguas.";
+
 /** Prefijo de callback_data para la eleccion de una solicitud concreta (LOW-2). */
 const CONSENT_CALLBACK_PREFIX = "csnt:";
 // Forma del callback_data: csnt:acc:<consentId> | csnt:rej:<consentId>. El UUID (36) mas
@@ -686,9 +692,14 @@ async function handleReunionConsent(
       // vuelve como callback_query `csnt:acc|rej:<id>` (handleConsentCallbackQuery).
       const pending = result.pending ?? [];
       if (pending.length > 0) {
+        const baseMsg = isAccept ? CONSENT_AMBIGUOUS_ACCEPT : CONSENT_AMBIGUOUS_REJECT;
+        // MEDIUM fix: si el backend truncó la lista (tope FIND_ALL_PENDING_LIMIT), avisar
+        // sin PII que hay más solicitudes ademas de las mostradas.
+        const msg =
+          result.truncated === true ? baseMsg + CONSENT_AMBIGUOUS_TRUNCATED_NOTE : baseMsg;
         await deps.transport.sendInlineKeyboard(
           chatId,
-          isAccept ? CONSENT_AMBIGUOUS_ACCEPT : CONSENT_AMBIGUOUS_REJECT,
+          msg,
           consentChoiceKeyboard(pending, isAccept),
         );
         return true;

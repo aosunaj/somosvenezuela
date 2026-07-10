@@ -56,7 +56,8 @@ function makeDeps(): AppDeps {
       anonymizeAuditContact: vi.fn(),
       getExpiredPendingConsents: vi.fn().mockResolvedValue([]),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
-      declineConsent: vi.fn().mockResolvedValue(undefined),
+      // Default: la fila SÍ estaba 'pending' → decline real (regresión legítima).
+      declineConsent: vi.fn().mockResolvedValue("declined"),
       // La sesión tiene a SEARCHER_CHAN y REGISTRANT_CHAN como partes.
       getConsentParties: vi.fn().mockResolvedValue({
         searcherChannelId: SEARCHER_CHAN,
@@ -207,6 +208,34 @@ describe("POST /consent/:id/respond — contrato by-channel (B5)", () => {
     // decline NO llama a acceptConsent.
     expect(
       (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> }).acceptConsent,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("200 rechazado sobre una sesión YA NO pending (declineConsent → no_op) → outcome 'noop', SIN notificar (BLOCKER fix, #28)", async () => {
+    const deps = makeDeps();
+    // El canal que responde resuelve al REGISTRANTE.
+    (deps.channelLinkRepo as { findChannelIdByChannel: ReturnType<typeof vi.fn> })
+      .findChannelIdByChannel.mockResolvedValue(REGISTRANT_CHAN);
+    // La fila ya no estaba 'pending' (p. ej. un botón de rechazo viejo sobre una
+    // sesión que avanzó a 'both_accepted' con relay activo): declineConsent no afecta
+    // ninguna fila.
+    (deps.consentRepo as { declineConsent: ReturnType<typeof vi.fn> })
+      .declineConsent.mockResolvedValue("no_op");
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/consent/${CONSENT_ID}/respond`,
+      headers: BOT_HEADERS,
+      payload: {
+        channel: { plataforma: "telegram", chatId: "tg-registrant" },
+        decision: "rechazado",
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, outcome: "noop" });
+    // Nunca se notifica un rechazo FALSO al buscador (el relay pudo seguir activo).
+    expect(
+      (deps.notificationRepo as { create: ReturnType<typeof vi.fn> }).create,
     ).not.toHaveBeenCalled();
   });
 
@@ -437,6 +466,41 @@ describe("POST /consent/respond-by-channel — owner-accept loop (Model B)", () 
     for (const p of (res.json() as { pending: Record<string, unknown>[] }).pending) {
       expect(Object.keys(p).sort()).toEqual(["consentId", "createdAt"]);
     }
+  });
+
+  it("MEDIUM fix: accept con exactamente FIND_ALL_PENDING_LIMIT pendientes → 'ambiguous' + truncated:true", async () => {
+    const deps = makeOwnerDeps();
+    const many = Array.from({ length: 20 }, (_, i) => ({
+      consentId: `c5000${String(i).padStart(3, "0")}-0000-4000-8000-000000000000`,
+      createdAt: "2026-07-10T10:00:00.000Z",
+    }));
+    (deps.consentRepo as { findAllPendingByRegistrantChannel: ReturnType<typeof vi.fn> })
+      .findAllPendingByRegistrantChannel.mockResolvedValue(many);
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { outcome: string; pending: unknown[]; truncated?: boolean };
+    expect(body.outcome).toBe("ambiguous");
+    expect(body.pending).toHaveLength(20);
+    expect(body.truncated).toBe(true);
+  });
+
+  it("con menos pendientes que el límite → 'ambiguous' SIN el campo truncated (regresión: contrato minimo)", async () => {
+    const deps = makeAmbiguousDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(Object.keys(res.json() as object)).not.toContain("truncated");
   });
 
   it("reject con VARIAS pendientes → outcome 'ambiguous', NO rechaza ninguna a ciegas (un 'no' es final)", async () => {

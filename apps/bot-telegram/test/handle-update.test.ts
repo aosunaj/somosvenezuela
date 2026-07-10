@@ -957,6 +957,47 @@ describe("LOW-2: el dueño con VARIAS pendientes ELIGE cuál con un botón inlin
     // La red de seguridad no se dispara: el callback fue manejado, no cae en silencio/RESCUE.
     expect(text).not.toContain(RESCUE);
   });
+
+  // BLOCKER fix: un botón `csnt:rej:<id>` VIEJO tocado sobre una sesión que ya avanzó
+  // (both_accepted/declined/expired) devuelve 'noop' — el bot NO debe mostrar "rechazado".
+  it("callback csnt:rej:<id> sobre una sesión YA resuelta (noop) → mensaje idempotente amable, NO 'rechazado'", async () => {
+    const backend = new FakeBackend({ respondByIdOutcome: "noop" });
+    const { deps, transport } = makeDeps(backend);
+
+    await handleUpdate(callbackUpdate("csnt:rej:bbbbbbbb-0000-4000-8000-000000000002"), deps);
+
+    expect(backend.respondConsentByIdCalls).toHaveLength(1);
+    const text = transport.allText();
+    expect(text).toMatch(/ya (fue|no)|atendid|expir/i);
+    expect(text).not.toContain("No compartiremos tu contacto");
+  });
+
+  // MEDIUM fix: cuando el backend indica `truncated` (lista topada), el mensaje
+  // ambiguous avisa (sin PII) que hay más solicitudes que las mostradas.
+  it("/aceptar con varias Y truncated:true → avisa que hay más solicitudes ademas de las mostradas", async () => {
+    const backend = new FakeBackend({
+      consentByChannelOutcome: "ambiguous",
+      consentByChannelPending: PENDING,
+      consentByChannelTruncated: true,
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    expect(transport.inlineSent[0]?.text).toContain("mas solicitudes");
+  });
+
+  it("/aceptar con varias y SIN truncated → no añade el aviso de más solicitudes (regresión)", async () => {
+    const backend = new FakeBackend({
+      consentByChannelOutcome: "ambiguous",
+      consentByChannelPending: PENDING,
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    expect(transport.inlineSent[0]?.text).not.toContain("mas solicitudes");
+  });
 });
 
 describe("comandos y updates raros", () => {
