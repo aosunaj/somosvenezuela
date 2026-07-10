@@ -64,6 +64,8 @@ function makeDeps(): AppDeps {
       }),
       // Por defecto NO hay sesión Model B pendiente para el canal (el bot cae al Model A).
       findPendingByRegistrantChannel: vi.fn().mockResolvedValue(null),
+      // LOW-2: por defecto el dueño no tiene ninguna pendiente (lista vacía → 'none').
+      findAllPendingByRegistrantChannel: vi.fn().mockResolvedValue([]),
     } as unknown as AppDeps["consentRepo"],
     autoMatchThreshold: 0.85,
     serviceToken: "test-token",
@@ -154,6 +156,38 @@ describe("POST /consent/:id/respond — contrato by-channel (B5)", () => {
     ).toHaveBeenCalledWith(CONSENT_ID, "searcher");
   });
 
+  it("200 accept devuelve el outcome del servicio (LOW-2: el botón por id muestra el mensaje correcto)", async () => {
+    const deps = makeDeps();
+    // accepted_one → una sola parte aceptó: falta la otra ('waiting').
+    (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> })
+      .acceptConsent.mockResolvedValue("accepted_one");
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/consent/${CONSENT_ID}/respond`,
+      headers: BOT_HEADERS,
+      payload: { channel: SEARCHER_CHANNEL, decision: "aceptado" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, outcome: "waiting" });
+  });
+
+  it("200 accept sobre una sesión ya resuelta/declinada (no_op) → outcome 'noop' (idempotente, no reabre)", async () => {
+    const deps = makeDeps();
+    // La RPC trata un accept sobre una sesión declinada/resuelta como no-op: NO reabre (#28).
+    (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> })
+      .acceptConsent.mockResolvedValue("no_op");
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: `/consent/${CONSENT_ID}/respond`,
+      headers: BOT_HEADERS,
+      payload: { channel: SEARCHER_CHANNEL, decision: "aceptado" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, outcome: "noop" });
+  });
+
   it("200 en rechazado válido (decision 'rechazado' → action 'decline')", async () => {
     const deps = makeDeps();
     // El canal que responde resuelve al REGISTRANTE.
@@ -236,14 +270,35 @@ describe("POST /consent/:id/respond — contrato by-channel (B5)", () => {
 describe("POST /consent/respond-by-channel — owner-accept loop (Model B)", () => {
   const REGISTRANT_CHANNEL = { plataforma: "telegram", chatId: "tg-owner" } as const;
   const PENDING = { consentId: CONSENT_ID };
+  const PENDING_DETAIL = { consentId: CONSENT_ID, createdAt: "2026-07-10T10:00:00.000Z" };
+  // Una SEGUNDA solicitud pendiente del mismo dueño (LOW-2: varias a la vez).
+  const CONSENT_ID_2 = "c5000002-0000-4000-8000-000000000002";
+  const PENDING_DETAIL_2 = {
+    consentId: CONSENT_ID_2,
+    createdAt: "2026-07-10T11:00:00.000Z",
+  };
 
-  /** Deps con el canal resuelto al REGISTRANTE y una sesión Model B pendiente. */
+  /** Deps con el canal resuelto al REGISTRANTE y UNA sola sesión Model B pendiente. */
   function makeOwnerDeps(): AppDeps {
     const deps = makeDeps();
     (deps.channelLinkRepo as { findChannelIdByChannel: ReturnType<typeof vi.fn> })
       .findChannelIdByChannel.mockResolvedValue(REGISTRANT_CHAN);
     (deps.consentRepo as { findPendingByRegistrantChannel: ReturnType<typeof vi.fn> })
       .findPendingByRegistrantChannel.mockResolvedValue(PENDING);
+    // Exactamente una pendiente → se resuelve sin fricción (mismo outcome de hoy).
+    (deps.consentRepo as { findAllPendingByRegistrantChannel: ReturnType<typeof vi.fn> })
+      .findAllPendingByRegistrantChannel.mockResolvedValue([PENDING_DETAIL]);
+    return deps;
+  }
+
+  /** Deps con el canal resuelto al REGISTRANTE y VARIAS sesiones pendientes (LOW-2). */
+  function makeAmbiguousDeps(): AppDeps {
+    const deps = makeOwnerDeps();
+    (deps.consentRepo as { findAllPendingByRegistrantChannel: ReturnType<typeof vi.fn> })
+      .findAllPendingByRegistrantChannel.mockResolvedValue([
+        PENDING_DETAIL,
+        PENDING_DETAIL_2,
+      ]);
     return deps;
   }
 
@@ -357,6 +412,50 @@ describe("POST /consent/respond-by-channel — owner-accept loop (Model B)", () 
     expect(res.json()).toEqual({ outcome: "declined" });
     expect(
       (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> }).acceptConsent,
+    ).not.toHaveBeenCalled();
+  });
+
+  it("accept con VARIAS pendientes → outcome 'ambiguous' + lista sin PII, NO resuelve ninguna a ciegas", async () => {
+    const deps = makeAmbiguousDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "accept" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      outcome: "ambiguous",
+      pending: [PENDING_DETAIL, PENDING_DETAIL_2],
+    });
+    // NO se resuelve ninguna a ciegas: aceptar la equivocada conectaría a la persona errónea.
+    expect(
+      (deps.consentRepo as { acceptConsent: ReturnType<typeof vi.fn> }).acceptConsent,
+    ).not.toHaveBeenCalled();
+    // La lista NO trae PII: solo consentId + createdAt (sin nombres/edad/zona/teléfono).
+    for (const p of (res.json() as { pending: Record<string, unknown>[] }).pending) {
+      expect(Object.keys(p).sort()).toEqual(["consentId", "createdAt"]);
+    }
+  });
+
+  it("reject con VARIAS pendientes → outcome 'ambiguous', NO rechaza ninguna a ciegas (un 'no' es final)", async () => {
+    const deps = makeAmbiguousDeps();
+    const app = await buildApp(deps);
+    const res = await app.inject({
+      method: "POST",
+      url: "/consent/respond-by-channel",
+      headers: BOT_HEADERS,
+      payload: { channel: REGISTRANT_CHANNEL, action: "reject" },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      outcome: "ambiguous",
+      pending: [PENDING_DETAIL, PENDING_DETAIL_2],
+    });
+    // Rechazar la equivocada a ciegas violaría "un 'no' es final" (#28): no se declina ninguna.
+    expect(
+      (deps.consentRepo as { declineConsent: ReturnType<typeof vi.fn> }).declineConsent,
     ).not.toHaveBeenCalled();
   });
 });
