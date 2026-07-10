@@ -67,6 +67,19 @@ export interface PendingConsentRef {
   readonly consentId: string;
 }
 
+/**
+ * Detalle SIN PII de una consent_session pendiente, para que el dueño ELIJA cuál
+ * resolver cuando tiene varias a la vez (LOW-2). Solo el id de la sesión y su
+ * marca de tiempo de creación: con eso el bot arma un label estable ("Solicitud 1 ·
+ * hace 2 h") sin exponer nombres, edad, zona ni teléfono (guardrail #1). El tipo de
+ * entidad (persona/mascota) NO se incluye: derivarlo exigiría un join a tablas con
+ * PII vía match_id, y el tiempo basta para desambiguar de forma segura.
+ */
+export interface PendingConsentDetail {
+  readonly consentId: string;
+  readonly createdAt: string;
+}
+
 // ── Interfaz del repositorio ────────────────────────────────────────────────
 
 /** Input para crear una consent_session. */
@@ -187,6 +200,24 @@ export interface ConsentRepo {
    * nunca PII.
    */
   findPendingByRegistrantChannel(channelId: string): Promise<PendingConsentRef | null>;
+
+  /**
+   * Devuelve TODAS las consent_sessions PENDIENTES donde el canal dado es el
+   * REGISTRANTE y aún no aceptó, ordenadas por created_at ASC (la más antigua
+   * primero). Espeja `findPendingByRegistrantChannel` pero SIN colapsar N pendientes
+   * a la más nueva: el owner-accept loop (LOW-2) las cuenta para decidir si resolver
+   * sin fricción (una sola) o pedir al dueño que ELIJA cuál (varias). Un dueño puede
+   * tener varias pending: varios finders reportan a la misma persona/mascota, o
+   * registró varias entidades; todas comparten registrant_channel_id.
+   *
+   * SELECT id, created_at FROM consent_sessions
+   *   WHERE registrant_channel_id = channelId
+   *     AND state = 'pending' AND registrant_accepted = false
+   *   ORDER BY created_at ASC.
+   *
+   * Devuelve cada una como PendingConsentDetail (id + createdAt); nunca PII.
+   */
+  findAllPendingByRegistrantChannel(channelId: string): Promise<PendingConsentDetail[]>;
 
   /**
    * Busca la consent_session PENDIENTE más reciente entre un par de canales
@@ -439,6 +470,41 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
       if (!data) return null;
 
       return { consentId: data.id };
+    },
+
+    async findAllPendingByRegistrantChannel(
+      channelId: string,
+    ): Promise<PendingConsentDetail[]> {
+      // SELECT id, created_at FROM consent_sessions
+      // WHERE registrant_channel_id = channelId
+      //   AND state = 'pending' AND registrant_accepted = false
+      // ORDER BY created_at ASC
+      //
+      // Mismos filtros que findPendingByRegistrantChannel; la diferencia es que NO
+      // colapsa a una (sin .limit(1).maybeSingle()): devuelve todas para que el dueño
+      // elija cuál resolver (LOW-2). Orden ASC → label estable "Solicitud 1, 2, ...".
+      const { data, error } = await (client
+        .from("consent_sessions")
+        .select("id, created_at")
+        .eq("registrant_channel_id", channelId)
+        .eq("state", CONSENT_SESSION_STATES.PENDING)
+        .eq("registrant_accepted", false)
+        .order("created_at", { ascending: true }) as unknown as Promise<{
+        data: Array<{ id: string; created_at: string }> | null;
+        error: { message: string; code?: string } | null;
+      }>);
+
+      if (error) {
+        throw new DbError(
+          `findAllPendingByRegistrantChannel falló: ${error.message}`,
+          error.code,
+        );
+      }
+
+      return (data ?? []).map((row) => ({
+        consentId: row.id,
+        createdAt: row.created_at,
+      }));
     },
 
     async findPendingBetween(
