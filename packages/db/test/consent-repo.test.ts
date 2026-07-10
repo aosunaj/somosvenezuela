@@ -33,6 +33,38 @@ function makeCapturingClient(row: unknown, eqCalls: EqCall[]): DbClient {
   return { from: () => builder } as unknown as DbClient;
 }
 
+interface OrderCall {
+  column: string;
+  ascending: boolean | undefined;
+}
+
+/**
+ * Fake DbClient para lecturas que devuelven una LISTA (sin .maybeSingle()): la cadena
+ * select().eq()...eq().order() se AWAITA directamente (el builder es thenable) y resuelve
+ * { data: rows, error }. Captura los .eq() y el .order() (columna + direccion) para
+ * verificar los filtros y el orden asc.
+ */
+function makeListClient(
+  rows: unknown[],
+  eqCalls: EqCall[],
+  orderCalls: OrderCall[] = [],
+): DbClient {
+  const builder = {
+    select: () => builder,
+    eq: (column: string, value: unknown) => {
+      eqCalls.push({ column, value });
+      return builder;
+    },
+    order: (column: string, opts?: { ascending?: boolean }) => {
+      orderCalls.push({ column, ascending: opts?.ascending });
+      return builder;
+    },
+    then: (resolve: (v: { data: unknown[]; error: null }) => unknown) =>
+      resolve({ data: rows, error: null }),
+  };
+  return { from: () => builder } as unknown as DbClient;
+}
+
 describe("ConsentRepo.findPendingByRegistrantChannel (Model B owner-accept loop)", () => {
   it("filtra por registrant_channel_id + state='pending' + registrant_accepted=false y devuelve el consentId", async () => {
     const eqCalls: EqCall[] = [];
@@ -57,6 +89,60 @@ describe("ConsentRepo.findPendingByRegistrantChannel (Model B owner-accept loop)
     const repo = createConsentRepo(makeCapturingClient(null, []));
     const result = await repo.findPendingByRegistrantChannel(REGISTRANT_CHAN);
     expect(result).toBeNull();
+  });
+});
+
+describe("ConsentRepo.findAllPendingByRegistrantChannel (LOW-2: owner elige cuál)", () => {
+  const ID_A = "d0000000-0000-4000-8000-00000000000a";
+  const ID_B = "d0000000-0000-4000-8000-00000000000b";
+  const CREATED_A = "2026-07-10T10:00:00.000Z";
+  const CREATED_B = "2026-07-10T11:00:00.000Z";
+
+  it("devuelve TODAS las pendientes del dueño (consentId + createdAt), no solo la más nueva", async () => {
+    const eqCalls: EqCall[] = [];
+    const orderCalls: OrderCall[] = [];
+    const repo = createConsentRepo(
+      makeListClient(
+        [
+          { id: ID_A, created_at: CREATED_A },
+          { id: ID_B, created_at: CREATED_B },
+        ],
+        eqCalls,
+        orderCalls,
+      ),
+    );
+
+    const result = await repo.findAllPendingByRegistrantChannel(REGISTRANT_CHAN);
+
+    // Espeja findPendingByRegistrantChannel pero SIN colapsar a una: devuelve la lista.
+    expect(result).toEqual([
+      { consentId: ID_A, createdAt: CREATED_A },
+      { consentId: ID_B, createdAt: CREATED_B },
+    ]);
+
+    // Mismos filtros: canal registrante + pending + registrant_accepted=false.
+    expect(eqCalls.find((c) => c.column === "registrant_channel_id")?.value).toBe(
+      REGISTRANT_CHAN,
+    );
+    expect(eqCalls.find((c) => c.column === "state")?.value).toBe("pending");
+    expect(eqCalls.find((c) => c.column === "registrant_accepted")?.value).toBe(false);
+    // Orden ASC (más antigua primero) para un label estable "Solicitud 1, 2, ...".
+    const order = orderCalls.find((c) => c.column === "created_at");
+    expect(order?.ascending).toBe(true);
+  });
+
+  it("con una sola pendiente devuelve una lista de un elemento", async () => {
+    const repo = createConsentRepo(
+      makeListClient([{ id: ID_A, created_at: CREATED_A }], []),
+    );
+    const result = await repo.findAllPendingByRegistrantChannel(REGISTRANT_CHAN);
+    expect(result).toEqual([{ consentId: ID_A, createdAt: CREATED_A }]);
+  });
+
+  it("devuelve lista vacía cuando el dueño no tiene ninguna pendiente", async () => {
+    const repo = createConsentRepo(makeListClient([], []));
+    const result = await repo.findAllPendingByRegistrantChannel(REGISTRANT_CHAN);
+    expect(result).toEqual([]);
   });
 });
 
