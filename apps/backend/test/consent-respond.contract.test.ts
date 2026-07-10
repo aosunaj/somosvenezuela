@@ -58,3 +58,51 @@ describe("contrato: respondConsent (bot) ↔ respondBodySchema (ruta)", () => {
     expect(parsed.success).toBe(true);
   });
 });
+
+describe("contrato: respondConsentById (bot) ↔ respondBodySchema + outcome de la ruta (LOW-2)", () => {
+  it("produce { decision:'aceptado', channel } válido, manda x-bot-secret y devuelve el outcome de la respuesta", async () => {
+    let capturedBody: unknown;
+    let capturedHeaders: Record<string, string> = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { body?: string; headers?: Record<string, string> }) => {
+        capturedBody = JSON.parse(init?.body ?? "{}");
+        capturedHeaders = init?.headers ?? {};
+        return {
+          ok: true,
+          async json() {
+            return { ok: true, outcome: "waiting" };
+          },
+        } as unknown as Response;
+      }),
+    );
+
+    const client = new HttpBackendClient("http://backend.test", "test-bot-secret");
+    const outcome = await client.respondConsentById(CONSENT_ID, "aceptado", {
+      plataforma: "telegram",
+      chatId: "tg-owner",
+    });
+
+    expect(respondBodySchema.safeParse(capturedBody).success).toBe(true);
+    expect((capturedBody as { decision: string }).decision).toBe("aceptado");
+    expect(capturedHeaders["x-bot-secret"]).toBe("test-bot-secret");
+    expect(outcome).toBe("waiting");
+  });
+
+  it("ante !res.ok (la sesión ya no existe) devuelve 'unavailable' sin lanzar (idempotente)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        return { ok: false, status: 404, async json() { return {}; } } as unknown as Response;
+      }),
+    );
+
+    const client = new HttpBackendClient("http://backend.test", "test-bot-secret");
+    const outcome = await client.respondConsentById(CONSENT_ID, "aceptado", {
+      plataforma: "telegram",
+      chatId: "tg-owner",
+    });
+
+    expect(outcome).toBe("unavailable");
+  });
+});

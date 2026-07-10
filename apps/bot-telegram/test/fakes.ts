@@ -6,11 +6,14 @@ import {
   type BackendClient,
   type ChannelIdentity,
   type ConsentByChannelOutcome,
+  type ConsentByChannelResult,
   type ForwardRelayCall as ForwardRelayCallType,
+  type PendingConsentSummary,
   type PublicPersonResult,
   type ConnectFoundPetStatus,
   type PublicPetResult,
   type RescatadoStatus,
+  type RespondByIdOutcome,
   type ReunionConsentStatus,
   type ReunionDecision,
   type ReunionRequestStatus,
@@ -240,13 +243,30 @@ interface FakeBackendOptions {
    * defecto 'none' → el adaptador cae al flujo Model A (comportamiento previo).
    */
   readonly consentByChannelOutcome?: ConsentByChannelOutcome;
+  /**
+   * Lista de pendientes que acompaña al outcome 'ambiguous' (LOW-2). Sin PII: solo
+   * consentId + createdAt. Ignorada si el outcome no es 'ambiguous'.
+   */
+  readonly consentByChannelPending?: readonly PendingConsentSummary[];
   /** Si true, `acceptConsentByChannel`/`rejectConsentByChannel` lanzan (caer al Model A). */
   readonly failConsentByChannel?: boolean;
+  /**
+   * Outcome de `respondConsentById` (LOW-2, resolver una sesión por id desde el botón
+   * inline). Por defecto 'relay_opened' (quedaron conectados).
+   */
+  readonly respondByIdOutcome?: RespondByIdOutcome;
 }
 
 /** Captura de una llamada al owner-accept loop by-channel (Model B). */
 export interface ConsentByChannelCall {
   readonly action: "accept" | "reject";
+  readonly channel: ChannelIdentity;
+}
+
+/** Captura de una llamada a `respondConsentById` (LOW-2: resolver una sesión por id). */
+export interface RespondConsentByIdCall {
+  readonly consentId: string;
+  readonly decision: ReunionDecision;
   readonly channel: ChannelIdentity;
 }
 
@@ -281,6 +301,7 @@ export class FakeBackend implements BackendClient {
   readonly reportRescatadoCalls: ReportRescatadoCall[] = [];
   readonly connectFoundPetCalls: ConnectFoundPetCall[] = [];
   readonly consentByChannelCalls: ConsentByChannelCall[] = [];
+  readonly respondConsentByIdCalls: RespondConsentByIdCall[] = [];
   /** Cuenta cuantas veces se llamo a cada lectura de mapa (sin argumentos). */
   listZonesCalls = 0;
   listNeedsCalls = 0;
@@ -414,20 +435,38 @@ export class FakeBackend implements BackendClient {
     return this.#opts.reunionConsentStatus ?? "accepted_waiting";
   }
 
-  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult> {
     this.consentByChannelCalls.push({ action: "accept", channel });
     if (this.#opts.failConsentByChannel === true) {
       throw new Error("backend caido (sintetico)");
     }
-    return this.#opts.consentByChannelOutcome ?? "none";
+    return this.#consentByChannelResult();
   }
 
-  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult> {
     this.consentByChannelCalls.push({ action: "reject", channel });
     if (this.#opts.failConsentByChannel === true) {
       throw new Error("backend caido (sintetico)");
     }
-    return this.#opts.consentByChannelOutcome ?? "none";
+    return this.#consentByChannelResult();
+  }
+
+  /** Arma el result object del by-channel loop; añade `pending` solo si es 'ambiguous'. */
+  #consentByChannelResult(): ConsentByChannelResult {
+    const outcome = this.#opts.consentByChannelOutcome ?? "none";
+    if (outcome === "ambiguous") {
+      return { outcome, pending: this.#opts.consentByChannelPending ?? [] };
+    }
+    return { outcome };
+  }
+
+  async respondConsentById(
+    consentId: string,
+    decision: ReunionDecision,
+    channel: ChannelIdentity,
+  ): Promise<RespondByIdOutcome> {
+    this.respondConsentByIdCalls.push({ consentId, decision, channel });
+    return this.#opts.respondByIdOutcome ?? "relay_opened";
   }
 
   async listZones(): Promise<readonly PublicZone[]> {

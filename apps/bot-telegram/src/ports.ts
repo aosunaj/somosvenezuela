@@ -90,8 +90,53 @@ export type ReunionDecision = "aceptado" | "rechazado";
  *   - 'declined'     : el dueño rechazó; nada se comparte.
  *   - 'none'         : no había una consent_session Model B pendiente para este
  *                      canal → el adaptador cae al flujo Model A (sin cambios).
+ *   - 'ambiguous'    : el dueño tiene VARIAS pendientes a la vez (LOW-2). El backend NO
+ *                      resuelve ninguna a ciegas; el adaptador le muestra un botón inline
+ *                      por cada una para que ELIJA cuál aceptar/rechazar.
  */
-export type ConsentByChannelOutcome = "relay_opened" | "waiting" | "declined" | "none";
+export type ConsentByChannelOutcome =
+  | "relay_opened"
+  | "waiting"
+  | "declined"
+  | "none"
+  | "ambiguous";
+
+/**
+ * Resumen SIN PII de una consent_session pendiente del dueño (LOW-2). Solo el id de la
+ * sesión y su marca de tiempo; con eso el adaptador arma un label estable
+ * ("Solicitud 1 · hace 2 h") sin exponer nombres, edad, zona ni teléfono (guardrail #1).
+ */
+export interface PendingConsentSummary {
+  readonly consentId: string;
+  readonly createdAt: string;
+}
+
+/**
+ * Resultado del owner-accept loop by-channel. Cuando `outcome === 'ambiguous'`, `pending`
+ * trae la lista (sin PII) de las solicitudes entre las que el dueño debe elegir.
+ */
+export interface ConsentByChannelResult {
+  readonly outcome: ConsentByChannelOutcome;
+  /** Solo presente cuando outcome === 'ambiguous'. */
+  readonly pending?: readonly PendingConsentSummary[];
+}
+
+/**
+ * Resultado de resolver UNA consent_session por id (POST /consent/:id/respond), cuando el
+ * dueño elige una desde el botón inline (LOW-2). Sin PII:
+ *   - 'relay_opened' : ambos aceptaron; quedaron conectados.
+ *   - 'waiting'      : el dueño aceptó esa solicitud; falta la otra parte.
+ *   - 'declined'     : el dueño rechazó esa solicitud.
+ *   - 'noop'         : la sesión ya estaba resuelta o declinada (idempotente; NO reabre, #28).
+ *   - 'unavailable'  : la sesión ya no existe o no se pudo resolver (mensaje idempotente,
+ *                      sin filtrar detalles internos).
+ */
+export type RespondByIdOutcome =
+  | "relay_opened"
+  | "waiting"
+  | "declined"
+  | "noop"
+  | "unavailable";
 
 /**
  * Estado que el backend devuelve al REGISTRANTE tras su respuesta. Sin contacto:
@@ -252,15 +297,30 @@ export interface BackendClient {
    * por su canal (POST /consent/respond-by-channel, action 'accept'). El backend la
    * correlaciona por la propiedad del canal y ejecuta el doble opt-in. Devuelve el
    * outcome para el mensaje al usuario. 'none' = no había sesión Model B → el
-   * adaptador cae al flujo Model A. NUNCA transporta contacto (guardrail #1).
+   * adaptador cae al flujo Model A. 'ambiguous' = varias pendientes (LOW-2): `pending`
+   * trae la lista sin PII para que el dueño elija. NUNCA transporta contacto (guardrail #1).
    */
-  acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome>;
+  acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult>;
   /**
    * OWNER-ACCEPT LOOP (Model B): el REGISTRANTE rechaza la consent_session pendiente
    * (POST /consent/respond-by-channel, action 'reject'). 'none' = no había sesión
-   * Model B → el adaptador cae al flujo Model A. Sin contacto (guardrail #1).
+   * Model B → el adaptador cae al flujo Model A. 'ambiguous' = varias pendientes (LOW-2).
+   * Sin contacto (guardrail #1).
    */
-  rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome>;
+  rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult>;
+  /**
+   * LOW-2: el dueño resuelve UNA consent_session ESPECÍFICA por su id (POST
+   * /consent/:id/respond), elegida desde el botón inline cuando tenía varias pendientes.
+   * El backend deriva server-side que el canal es el REGISTRANTE (B5: nunca confía en el
+   * rol que declare el cliente) y ejecuta el doble opt-in. Devuelve el outcome para el
+   * mensaje al usuario; ante una sesión ya resuelta/declinada o inexistente devuelve
+   * 'noop'/'unavailable' (mensaje idempotente, NUNCA reabre un "no", #28). Sin contacto.
+   */
+  respondConsentById(
+    consentId: string,
+    decision: ReunionDecision,
+    channel: ChannelIdentity,
+  ): Promise<RespondByIdOutcome>;
   listZones(): Promise<readonly PublicZone[]>;
   listNeeds(): Promise<readonly PublicNeed[]>;
   // ── Relay methods (F4, design v3) ─────────────────────────────────────────
