@@ -5,6 +5,7 @@ import type {
   MatchRepo,
   NotificationRepo,
   PersonRepo,
+  RelayRepo,
   SecureDeleteRepo,
   SearchRepo,
 } from "db";
@@ -80,6 +81,7 @@ export interface RescatadoDeps {
     | "findDeclinedBetween"
     | "markConsentExpired"
   >;
+  readonly relayRepo: Pick<RelayRepo, "findActiveRelayBetween">;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
 
@@ -167,6 +169,21 @@ export async function reportRescatado(
   );
   if (declined !== null) {
     return { outcome: "declined_previously" };
+  }
+
+  // ── Par YA conectado (relay activo, LOW-1) ───────────────────────────────────
+  // Si ya existe un relay ACTIVO entre este finder y este dueno, la conexion ya esta en
+  // curso: no abrimos otra consent, no creamos match, no re-notificamos. Guard por relay
+  // ACTIVO (no por both_accepted): si el par cerro el relay con /cancelar, un re-reporte
+  // legitimo SI debe poder reconectar. Va DESPUES de findDeclinedBetween para no romper la
+  // proteccion del "no". Outcome idempotente 'queued', igual que el caso pending (sin
+  // consentSessionId: no se abre ninguna consent nueva).
+  const activeRelay = await deps.relayRepo.findActiveRelayBetween(
+    input.searcherChannelId,
+    ownerChannelId,
+  );
+  if (activeRelay !== null) {
+    return { outcome: "queued" };
   }
 
   // ── Match de la conexion: person_id set, search_id null (sin busqueda formal). ──

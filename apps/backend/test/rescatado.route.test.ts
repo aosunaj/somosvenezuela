@@ -91,6 +91,12 @@ function makeFakeDeps(
       },
       async markConsentExpired(_id) {},
     },
+    relayRepo: {
+      // LOW-1: par no conectado por defecto (sin relay activo previo).
+      async findActiveRelayBetween(_a, _b) {
+        return null;
+      },
+    },
     notificationRepo: {
       async create(_input) {},
       async listPending() {

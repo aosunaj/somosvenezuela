@@ -52,6 +52,10 @@ function makeDeps(
       openConsentSession: vi.fn().mockResolvedValue("d0000000-0000-4000-8000-000000000001"),
       acceptConsent: vi.fn().mockResolvedValue("accepted_one"),
     },
+    relayRepo: {
+      // LOW-1: par no conectado por defecto (sin relay activo previo).
+      findActiveRelayBetween: vi.fn().mockResolvedValue(null),
+    },
     notificationRepo: {
       create: vi.fn().mockResolvedValue({ id: "n-1" }),
     },

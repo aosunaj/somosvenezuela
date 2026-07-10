@@ -4,6 +4,7 @@ import type {
   ConsentRepo,
   MatchRepo,
   NotificationRepo,
+  RelayRepo,
   SecureDeleteRepo,
 } from "db";
 
@@ -49,6 +50,7 @@ export interface ConnectFoundPetDeps {
     | "findDeclinedBetween"
     | "markConsentExpired"
   >;
+  readonly relayRepo: Pick<RelayRepo, "findActiveRelayBetween">;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
 
@@ -112,6 +114,16 @@ export async function connectFoundPet(
     //     hueco. El propio declinante sí puede reabrir invirtiendo los roles (devuelve null).
     const declined = await deps.consentRepo.findDeclinedBetween(finderChannelId, ownerChannelId);
     if (declined !== null) return { status: "declined_previously" };
+
+    // 4d) YA CONECTADOS (LOW-1): si ya existe un relay ACTIVO entre este finder y este
+    //     dueno, la conexion ya esta en curso. No abrimos otra consent, no creamos match, no
+    //     re-notificamos. Guard por relay ACTIVO (no por both_accepted): si el par cerro el
+    //     relay con /cancelar, un re-reporte legitimo SI debe poder reconectar (both_accepted
+    //     persiste aunque el relay se cierre, y suprimiria reconexiones legitimas). Va
+    //     DESPUES de findDeclinedBetween para no romper la proteccion del "no" (un declinado
+    //     sigue cortando antes). Outcome idempotente 'requested', igual que el caso pending.
+    const activeRelay = await deps.relayRepo.findActiveRelayBetween(finderChannelId, ownerChannelId);
+    if (activeRelay !== null) return { status: "requested" };
 
     // 5) Match de la conexion: pet_id set, search_id null (sin busqueda ficticia).
     const match = await deps.matchRepo.create({

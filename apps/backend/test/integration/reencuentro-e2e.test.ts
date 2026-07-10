@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AuditRepo, ConsentRepo, NotificationRepo, PersonRepo, SearchRepo } from "db";
+import type { AuditRepo, ConsentRepo, NotificationRepo, PersonRepo, RelayRepo, SearchRepo } from "db";
 
 // E2E integration tests — ciclo completo de reencuentro (PR 6, judgment-r3).
 //
@@ -206,6 +206,10 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
       findDeclinedBetween: vi.fn().mockResolvedValue(null),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
     };
+    // LOW-1: par no conectado (sin relay activo previo) → la auto-conexion sigue su curso.
+    const relayRepo: Pick<RelayRepo, "findActiveRelayBetween"> = {
+      findActiveRelayBetween: vi.fn().mockResolvedValue(null),
+    };
 
     const result = await reportRescatado(
       {
@@ -215,6 +219,7 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
         channelLinkRepo,
         matchRepo,
         consentRepo,
+        relayRepo,
         notificationRepo,
       },
       {
@@ -262,9 +267,12 @@ describe("E2E Slice D: rescatado — guardrail #4 (no auto a_salvo)", () => {
     const secureDeleteRepo = { getPersonContactId: vi.fn().mockResolvedValue(null) };
     const channelLinkRepo = { findChannelIdByContact: vi.fn().mockResolvedValue(null) };
     const matchRepo = { create: vi.fn() };
+    const relayRepo: Pick<RelayRepo, "findActiveRelayBetween"> = {
+      findActiveRelayBetween: vi.fn().mockResolvedValue(null),
+    };
 
     const result = await reportRescatado(
-      { personRepo, searchRepo, secureDeleteRepo, channelLinkRepo, matchRepo, consentRepo, notificationRepo },
+      { personRepo, searchRepo, secureDeleteRepo, channelLinkRepo, matchRepo, consentRepo, relayRepo, notificationRepo },
       {
         personId: S_PERSON_ID,
         searcherChannelId: S_SEARCHER_CHAN,

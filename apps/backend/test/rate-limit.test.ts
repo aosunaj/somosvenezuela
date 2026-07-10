@@ -200,6 +200,11 @@ function makeFakeRescatadoDeps(): RescatadoRouteDeps {
       },
       async markConsentExpired() {},
     },
+    relayRepo: {
+      async findActiveRelayBetween() {
+        return null;
+      },
+    },
     notificationRepo: {
       async create() {},
     },
