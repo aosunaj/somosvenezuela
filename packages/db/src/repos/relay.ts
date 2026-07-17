@@ -20,6 +20,12 @@ export interface ActiveRelay {
   otherChannelId: string;
 }
 
+/** Referencia mínima a un relay activo entre un PAR de canales (guard de idempotencia). */
+export interface ActiveRelayBetween {
+  /** UUID de la sesión de relay activa entre el par. */
+  relayId: string;
+}
+
 /**
  * Partes del relay con sus flags de reveal y contact_id.
  * SENSIBLE: solo se lee al momento del intercambio bilateral — nunca antes.
@@ -68,6 +74,20 @@ export interface RelayRepo {
    * (design getActiveRelay contract: { relayId, otherChannelId } | null)
    */
   getActiveRelay(channelId: string): Promise<ActiveRelay | null>;
+
+  /**
+   * Busca un relay ACTIVO entre DOS canales dados, sin importar el orden (la relación es
+   * simétrica: A↔B). Devuelve { relayId } si el par ya está conectado, o null si no.
+   *
+   * Guard de idempotencia de los servicios de reencuentro Model B (pet-reunion, rescatado,
+   * reunion-connect, LOW-1): un re-reporte de un par YA conectado no debe abrir otra
+   * consent_session ni re-notificar. A diferencia de getActiveRelay (keyed por UN canal),
+   * este filtra por el PAR exacto.
+   */
+  findActiveRelayBetween(
+    channelA: string,
+    channelB: string,
+  ): Promise<ActiveRelayBetween | null>;
 
   /**
    * Cierra un relay (state='closed'). Llamado por /cancelar en relay o por
@@ -119,6 +139,32 @@ export function createRelayRepo(client: DbClient): RelayRepo {
           : data.party_a_channel_id;
 
       return { relayId: data.id, otherChannelId };
+    },
+
+    async findActiveRelayBetween(
+      channelA: string,
+      channelB: string,
+    ): Promise<ActiveRelayBetween | null> {
+      // Par simétrico A↔B: coincide (party_a=A ∧ party_b=B) O (party_a=B ∧ party_b=A).
+      // Aprovecha el índice parcial relay_sessions_active_idx (party_a, party_b) WHERE
+      // state='active' (migración 0008).
+      const { data, error } = await client
+        .from("relay_sessions")
+        .select("id")
+        .eq("state", "active")
+        .or(
+          `and(party_a_channel_id.eq.${channelA},party_b_channel_id.eq.${channelB}),` +
+            `and(party_a_channel_id.eq.${channelB},party_b_channel_id.eq.${channelA})`,
+        )
+        .limit(1)
+        .maybeSingle<{ id: string }>();
+
+      if (error) {
+        throw new DbError(`findActiveRelayBetween falló: ${error.message}`, error.code);
+      }
+      if (!data) return null;
+
+      return { relayId: data.id };
     },
 
     async closeRelay(relayId: string): Promise<void> {

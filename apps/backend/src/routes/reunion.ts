@@ -1,6 +1,13 @@
 import { z } from "zod";
 import { plataformaCanalSchema } from "core";
-import type { ChannelLinkRepo, ConsentRepo, MatchRepo, NotificationRepo, PersonRepo } from "db";
+import type {
+  ChannelLinkRepo,
+  ConsentRepo,
+  MatchRepo,
+  NotificationRepo,
+  PersonRepo,
+  RelayRepo,
+} from "db";
 import type { ReunionConsentResult } from "db";
 import { connectReunion, type ReunionConnectDeps } from "../services/reunion-connect.js";
 import { sensitiveRouteRateLimit } from "../rate-limit.js";
@@ -54,6 +61,8 @@ export interface ReunionDeps {
     | "findDeclinedBetween"
     | "markConsentExpired"
   >;
+  /** Guard de par ya conectado (relay activo, LOW-1) para la auto-conexion Model B. */
+  relayRepo: Pick<RelayRepo, "findActiveRelayBetween">;
   /** Cola de notificaciones: aviso al registrante / buscador. */
   notificationRepo: Pick<NotificationRepo, "create">;
 }
@@ -156,6 +165,7 @@ export function registerReunionRoutes(app: FastifyInstance, deps: ReunionDeps): 
         personRepo: deps.personRepo,
         channelLinkRepo: deps.channelLinkRepo,
         consentRepo: deps.consentRepo,
+        relayRepo: deps.relayRepo,
         notificationRepo: deps.notificationRepo,
       };
       const result = await connectReunion(connectDeps, {

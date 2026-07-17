@@ -12,13 +12,17 @@ import {
 } from "core";
 import { scanRelayContent } from "core/utils/scanRelayContent";
 import { detectDomainFromText, initialUnifiedEntryState } from "core/unified-entry";
+import type { InlineButton } from "core/menu";
 import { sendReplies } from "./send-replies.js";
 import { telegramUpdateSchema } from "./telegram-types.js";
 import type {
   BackendClient,
   ChannelIdentity,
   ConsentByChannelOutcome,
+  PendingConsentSummary,
+  RespondByIdOutcome,
   ReunionConsentStatus,
+  ReunionDecision,
   SessionStore,
   TelegramTransport,
 } from "./ports.js";
@@ -165,6 +169,30 @@ const CONSENT_BY_CHANNEL_CONNECTED =
   "Listo, quedaron conectados. En un momento podran escribirse por aqui de forma segura.";
 const CONSENT_BY_CHANNEL_WAITING = REUNION_ACCEPT_REQUESTED;
 const CONSENT_BY_CHANNEL_DECLINED = REUNION_REJECTED;
+
+// LOW-2: cuando el dueno tiene VARIAS solicitudes pendientes a la vez, no resolvemos
+// ninguna a ciegas: le mostramos un boton por cada una para que ELIJA cual. Textos sin
+// PII (guardrail #1): el label de cada boton es solo "Solicitud N + tiempo relativo".
+const CONSENT_AMBIGUOUS_ACCEPT =
+  "Tienes varias solicitudes de conexion pendientes. Elegi cual quieres aceptar tocando una:";
+const CONSENT_AMBIGUOUS_REJECT =
+  "Tienes varias solicitudes de conexion pendientes. Elegi cual quieres rechazar tocando una:";
+// Respuesta idempotente cuando la solicitud elegida ya no esta pendiente (otra persona la
+// resolvio, expiro, o fue un "no" firme que no se reabre, #28). Amable, sin filtrar internos.
+const CONSENT_RESOLVED_IDEMPOTENT =
+  "Esa solicitud ya fue atendida o ya no esta disponible. Si necesitas algo mas, escribe /ayuda.";
+
+// MEDIUM fix: cuando el backend indica `truncated` (la lista llego al tope
+// FIND_ALL_PENDING_LIMIT), avisamos que hay MAS solicitudes de las que se muestran.
+// Sin PII (guardrail #1): ningun numero exacto de solicitudes ni datos de las mismas.
+const CONSENT_AMBIGUOUS_TRUNCATED_NOTE =
+  "\n\nTienes mas solicitudes ademas de estas; por ahora te mostramos las mas antiguas.";
+
+/** Prefijo de callback_data para la eleccion de una solicitud concreta (LOW-2). */
+const CONSENT_CALLBACK_PREFIX = "csnt:";
+// Forma del callback_data: csnt:acc:<consentId> | csnt:rej:<consentId>. El UUID (36) mas
+// el prefijo (9) cabe holgado en el limite de 64 bytes de Telegram.
+const CONSENT_CALLBACK_RE = /^csnt:(acc|rej):(.+)$/;
 
 // Mensajes del relay (espanol neutral, guardrail #1: sin datos de la otra parte).
 const RELAY_FORWARDED = "Mensaje enviado.";
@@ -401,6 +429,11 @@ async function dispatch(
     })
   )
     return;
+
+  // 0b) Eleccion de una solicitud concreta (LOW-2): callback_query con prefijo `csnt:`.
+  //     El dueno toco uno de los botones que le mostramos cuando tenia varias pendientes.
+  //     Se maneja aqui, antes de parsear el mensaje (un callback no trae message.text).
+  if (await handleConsentCallbackQuery(rawUpdate, deps)) return;
 
   // 1) Sanear: lo que no sea un mensaje de un chat se ignora con seguridad.
   const parsed = telegramUpdateSchema.safeParse(rawUpdate);
@@ -650,11 +683,30 @@ async function handleReunionConsent(
   // intercambio directo fue eliminado, guardrail #1). Ante un fallo del Model B
   // tambien caemos al Model A: nunca dejamos al usuario sin respuesta (guardrail #1).
   try {
-    const outcome = isAccept
+    const result = isAccept
       ? await deps.backend.acceptConsentByChannel(channel)
       : await deps.backend.rejectConsentByChannel(channel);
-    if (outcome !== "none") {
-      await deps.transport.sendMessage(chatId, consentByChannelMessage(outcome));
+    if (result.outcome === "ambiguous") {
+      // LOW-2: el dueno tiene VARIAS pendientes. NO resolvemos ninguna a ciegas: le
+      // mostramos un boton por cada una (label sin PII) para que ELIJA cual. El toque
+      // vuelve como callback_query `csnt:acc|rej:<id>` (handleConsentCallbackQuery).
+      const pending = result.pending ?? [];
+      if (pending.length > 0) {
+        const baseMsg = isAccept ? CONSENT_AMBIGUOUS_ACCEPT : CONSENT_AMBIGUOUS_REJECT;
+        // MEDIUM fix: si el backend truncó la lista (tope FIND_ALL_PENDING_LIMIT), avisar
+        // sin PII que hay más solicitudes ademas de las mostradas.
+        const msg =
+          result.truncated === true ? baseMsg + CONSENT_AMBIGUOUS_TRUNCATED_NOTE : baseMsg;
+        await deps.transport.sendInlineKeyboard(
+          chatId,
+          msg,
+          consentChoiceKeyboard(pending, isAccept),
+        );
+        return true;
+      }
+      // Anomalia (ambiguous sin lista): no resolvemos a ciegas; caemos al Model A honesto.
+    } else if (result.outcome !== "none") {
+      await deps.transport.sendMessage(chatId, consentByChannelMessage(result.outcome));
       return true;
     }
   } catch {
@@ -676,7 +728,7 @@ async function handleReunionConsent(
 
 /** Traduce el outcome del owner-accept loop (Model B) a un mensaje calido. */
 function consentByChannelMessage(
-  outcome: Exclude<ConsentByChannelOutcome, "none">,
+  outcome: Exclude<ConsentByChannelOutcome, "none" | "ambiguous">,
 ): string {
   switch (outcome) {
     case "relay_opened":
@@ -685,6 +737,114 @@ function consentByChannelMessage(
       return CONSENT_BY_CHANNEL_WAITING;
     case "declined":
       return CONSENT_BY_CHANNEL_DECLINED;
+  }
+}
+
+/**
+ * Atiende el callback_query de eleccion de una solicitud concreta (LOW-2): el dueno toco
+ * uno de los botones `csnt:acc|rej:<id>` que le mostramos cuando tenia varias pendientes.
+ * Resuelve ESA sesion por su id (POST /consent/:id/respond) y responde el mensaje correcto.
+ *
+ * Devuelve `true` si el callback era una eleccion de solicitud (ya respondida), o `false`
+ * si no le corresponde (otro prefijo o forma desconocida): el llamador sigue y la red de
+ * seguridad de processUpdate envia RESCUE. El ACK del spinner ya lo hizo `handleUpdate`
+ * (o el handler del menu como retry), asi que aqui solo resolvemos y respondemos.
+ */
+async function handleConsentCallbackQuery(
+  rawUpdate: unknown,
+  deps: UpdateDeps,
+): Promise<boolean> {
+  const parsed = telegramUpdateSchema.safeParse(rawUpdate);
+  if (!parsed.success) return false;
+  const cq = parsed.data.callback_query;
+  if (cq === undefined) return false;
+
+  const data = cq.data;
+  if (data === undefined || !data.startsWith(CONSENT_CALLBACK_PREFIX)) return false;
+
+  const choice = parseConsentCallback(data);
+  if (choice === null) return false; // prefijo csnt: pero forma desconocida → RESCUE.
+
+  const chatId = cq.message?.chat.id ?? cq.from?.id;
+  if (chatId === undefined) return false;
+
+  const channel: ChannelIdentity = { plataforma: PLATAFORMA, chatId: String(chatId) };
+  let outcome: RespondByIdOutcome;
+  try {
+    outcome = await deps.backend.respondConsentById(
+      choice.consentId,
+      choice.decision,
+      channel,
+    );
+  } catch {
+    // Nunca dejamos al usuario colgado: un fallo se trata como idempotente/no disponible.
+    outcome = "unavailable";
+  }
+  await deps.transport.sendMessage(chatId, respondByIdMessage(outcome));
+  return true;
+}
+
+/**
+ * Parsea el callback_data de una eleccion de solicitud: `csnt:acc:<id>` → aceptado,
+ * `csnt:rej:<id>` → rechazado. Devuelve null si no encaja (forma desconocida).
+ */
+function parseConsentCallback(
+  data: string,
+): { readonly decision: ReunionDecision; readonly consentId: string } | null {
+  const match = CONSENT_CALLBACK_RE.exec(data);
+  if (match === null) return null;
+  const action = match[1];
+  const consentId = match[2];
+  if (consentId === undefined || consentId.length === 0) return null;
+  return {
+    decision: action === "acc" ? "aceptado" : "rechazado",
+    consentId,
+  };
+}
+
+/**
+ * Arma el teclado inline de eleccion: un boton por solicitud pendiente. El label NO lleva
+ * PII (guardrail #1): solo el ordinal y el tiempo relativo desde que llego la solicitud.
+ */
+function consentChoiceKeyboard(
+  pending: readonly PendingConsentSummary[],
+  isAccept: boolean,
+): InlineButton[][] {
+  const action = isAccept ? "acc" : "rej";
+  return pending.map((p, index) => [
+    {
+      text: `Solicitud ${index + 1} - ${relativeTime(p.createdAt)}`,
+      callbackData: `${CONSENT_CALLBACK_PREFIX}${action}:${p.consentId}`,
+    },
+  ]);
+}
+
+/** Tiempo relativo humano y sin PII a partir de un timestamp ISO (para el label del boton). */
+function relativeTime(iso: string): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "hace un momento";
+  const diffMs = Date.now() - then;
+  if (diffMs < 60_000) return "recien";
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) return `hace ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `hace ${hours} h`;
+  const days = Math.floor(hours / 24);
+  return `hace ${days} d`;
+}
+
+/** Traduce el resultado de resolver una solicitud por id (LOW-2) a un mensaje calido. */
+function respondByIdMessage(outcome: RespondByIdOutcome): string {
+  switch (outcome) {
+    case "relay_opened":
+      return CONSENT_BY_CHANNEL_CONNECTED;
+    case "waiting":
+      return CONSENT_BY_CHANNEL_WAITING;
+    case "declined":
+      return CONSENT_BY_CHANNEL_DECLINED;
+    case "noop":
+    case "unavailable":
+      return CONSENT_RESOLVED_IDEMPOTENT;
   }
 }
 

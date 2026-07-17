@@ -27,6 +27,8 @@ function makeDeps(overrides: {
   pendingBetween?: { consentId: string } | null;
   /** consent_session DECLINADA previa entre finder y dueno (protección del "no"). */
   declinedBetween?: { consentId: string } | null;
+  /** relay ACTIVO existente entre finder y dueno (par ya conectado, LOW-1). */
+  activeRelayBetween?: { relayId: string } | null;
 } = {}): ConnectFoundPetDeps {
   const ownerContactId =
     overrides.ownerContactId === undefined ? OWNER_CONTACT_ID : overrides.ownerContactId;
@@ -63,6 +65,10 @@ function makeDeps(overrides: {
         return "accepted_one";
       }),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
+    },
+    relayRepo: {
+      // LOW-1: por defecto el par NO esta conectado (sin relay activo previo).
+      findActiveRelayBetween: vi.fn().mockResolvedValue(overrides.activeRelayBetween ?? null),
     },
     notificationRepo: {
       create: vi.fn().mockImplementation(async () => {
@@ -198,6 +204,39 @@ describe("connectFoundPet — protección del 'no' (declined previo entre finder
       OWNER_CHANNEL_ID,
     );
     expect(deps.consentRepo.openConsentSession).toHaveBeenCalled();
+  });
+});
+
+describe("connectFoundPet — re-reporte de un par YA conectado (relay activo, LOW-1)", () => {
+  it("si ya hay un relay ACTIVO entre finder y dueno → requested; NO abre consent, NO crea match, NO re-notifica", async () => {
+    const deps = makeDeps({ activeRelayBetween: { relayId: "f0000000-0000-4000-8000-0000000000ab" } });
+
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    // La conexion ya esta viva: outcome idempotente 'requested', sin duplicar nada.
+    expect(result.status).toBe("requested");
+    expect(deps.matchRepo.create).not.toHaveBeenCalled();
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+    // El guard consulta el par (finder, dueno).
+    expect(deps.relayRepo.findActiveRelayBetween).toHaveBeenCalledWith(
+      FINDER_CHANNEL_ID,
+      OWNER_CHANNEL_ID,
+    );
+  });
+
+  it("el guard de relay activo va DESPUES del de declined (un 'no' firme sigue cortando antes)", async () => {
+    // Par con declined previo Y relay activo: gana la protección del "no" (declined_previously).
+    const deps = makeDeps({
+      declinedBetween: { consentId: CONSENT_ID },
+      activeRelayBetween: { relayId: "f0000000-0000-4000-8000-0000000000ab" },
+    });
+
+    const result = await connectFoundPet(deps, { petId: PET_ID, finderChannel: FINDER_CHANNEL });
+
+    expect(result.status).toBe("declined_previously");
+    // El declined corta antes: el guard de relay ni siquiera se consulta.
+    expect(deps.relayRepo.findActiveRelayBetween).not.toHaveBeenCalled();
   });
 });
 

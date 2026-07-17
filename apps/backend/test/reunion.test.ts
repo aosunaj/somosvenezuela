@@ -12,6 +12,7 @@ import type {
   NotificationCreate,
   NotificationRepo,
   PersonRepo,
+  RelayRepo,
   ReunionCandidate,
   ReunionConsentResult,
   ReunionParteContacto,
@@ -204,6 +205,16 @@ function makeFakeNotificationRepo(calls: Calls): NotificationRepo {
   };
 }
 
+// LOW-1: guard de par ya conectado. Por defecto el par NO tiene relay activo, así que la
+// auto-conexion sigue su curso normal (abre consent / notifica).
+function makeFakeRelayRepo(): Pick<RelayRepo, "findActiveRelayBetween"> {
+  return {
+    async findActiveRelayBetween(_a, _b) {
+      return null;
+    },
+  };
+}
+
 // FIX 3: ReunionParteContacto ya no lleva telefono (respondReunion ya no lo lee).
 function parte(contactId: string, channelId: string | null): ReunionParteContacto {
   return { contactId, channelId };
@@ -227,6 +238,7 @@ function buildWith(
     matchRepo: makeFakeMatchRepo(calls, matchConfig),
     personRepo: makeFakePersonRepo(personConfig),
     consentRepo: makeFakeConsentRepo(calls, consentConfig),
+    relayRepo: makeFakeRelayRepo(),
     notificationRepo: makeFakeNotificationRepo(calls),
   });
 }

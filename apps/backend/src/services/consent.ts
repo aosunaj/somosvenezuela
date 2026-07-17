@@ -78,7 +78,16 @@ export async function respondConsent(
     // notificar, para que el rechazo quede firme aunque la notificación falle. Sin esto
     // la sesión seguiría 'pending' y un /aceptar posterior reconectaría con quien fue
     // rechazado (findPendingByRegistrantChannel la volvería a ofrecer).
-    await deps.consentRepo.declineConsent(consentId);
+    const declineResult = await deps.consentRepo.declineConsent(consentId);
+
+    if (declineResult === "no_op") {
+      // BLOCKER fix: la fila YA NO estaba 'pending' (p. ej. un botón de rechazo viejo,
+      // LOW-2, tocado sobre una sesión que mientras tanto llegó a 'both_accepted' con
+      // relay activo). declineConsent NO tocó la fila — idempotente, sin efecto real:
+      // NO notificamos un rechazo falso al otro lado, NI auditamos un decline que no
+      // ocurrió (evita corromper el relay activo y violar el guard "no reabre", #28).
+      return RESPOND_CONSENT_OUTCOME.NOOP;
+    }
 
     // El que declina → notificar al otro que ya no sigue
     await deps.notificationRepo.create({

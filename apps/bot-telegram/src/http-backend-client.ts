@@ -15,10 +15,11 @@ import {
   type BackendClient,
   type ChannelIdentity,
   type ConnectFoundPetStatus,
-  type ConsentByChannelOutcome,
+  type ConsentByChannelResult,
   type PublicPersonResult,
   type PublicPetResult,
   type RescatadoStatus,
+  type RespondByIdOutcome,
   type ReunionConsentStatus,
   type ReunionDecision,
   type ReunionRequestStatus,
@@ -363,29 +364,37 @@ export class HttpBackendClient implements BackendClient {
     return reunionConsentResponseSchema.parse(json).status;
   }
 
-  /** Schema for POST /consent/respond-by-channel response. */
+  /** Schema for POST /consent/respond-by-channel response (incluye 'ambiguous' + lista). */
   static readonly #consentByChannelResponseSchema = z.object({
-    outcome: z.enum(["relay_opened", "waiting", "declined", "none"]),
+    outcome: z.enum(["relay_opened", "waiting", "declined", "none", "ambiguous"]),
+    // Solo presente cuando outcome === 'ambiguous' (LOW-2). Sin PII: id + createdAt.
+    pending: z
+      .array(z.object({ consentId: z.string(), createdAt: z.string() }))
+      .optional(),
+    // MEDIUM fix: solo presente (true) cuando la lista llegó al tope del backend
+    // (FIND_ALL_PENDING_LIMIT) — hay más pendientes que las mostradas.
+    truncated: z.boolean().optional(),
   });
 
-  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+  async acceptConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult> {
     return this.#respondConsentByChannel(channel, "accept");
   }
 
-  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelOutcome> {
+  async rejectConsentByChannel(channel: ChannelIdentity): Promise<ConsentByChannelResult> {
     return this.#respondConsentByChannel(channel, "reject");
   }
 
   /**
    * POST /consent/respond-by-channel (Model B owner-accept loop). El backend
    * correlaciona la consent_session pendiente por la propiedad del canal y ejecuta
-   * el doble opt-in. Ante cualquier fallo (red/parse/no ok) devuelve 'none' — el
-   * default SEGURO: el adaptador cae al flujo Model A previo, sin doble-manejo.
+   * el doble opt-in. Ante cualquier fallo (red/parse/no ok) devuelve { outcome:'none' }
+   * — el default SEGURO: el adaptador cae al flujo Model A previo, sin doble-manejo.
+   * Con outcome 'ambiguous' (varias pendientes, LOW-2) devuelve también la lista sin PII.
    */
   async #respondConsentByChannel(
     channel: ChannelIdentity,
     action: "accept" | "reject",
-  ): Promise<ConsentByChannelOutcome> {
+  ): Promise<ConsentByChannelResult> {
     try {
       const res = await this.#fetch(`${this.#baseUrl}/consent/respond-by-channel`, {
         method: "POST",
@@ -396,14 +405,59 @@ export class HttpBackendClient implements BackendClient {
           action,
         }),
       });
-      if (!res.ok) return "none";
+      if (!res.ok) return { outcome: "none" };
       const json: unknown = await res.json();
       const parsed = HttpBackendClient.#consentByChannelResponseSchema.safeParse(json);
-      if (!parsed.success) return "none";
-      return parsed.data.outcome;
+      if (!parsed.success) return { outcome: "none" };
+      const { outcome, pending, truncated } = parsed.data;
+      if (outcome === "ambiguous") {
+        return { outcome, pending: pending ?? [], truncated: truncated ?? false };
+      }
+      return { outcome };
     } catch {
       // Red/parse: caer al Model A (comportamiento previo). Nunca colgamos al usuario.
-      return "none";
+      return { outcome: "none" };
+    }
+  }
+
+  /** Schema for POST /consent/:id/respond response (LOW-2: outcome de la resolución por id). */
+  static readonly #respondByIdResponseSchema = z.object({
+    ok: z.literal(true),
+    outcome: z.enum(["relay_opened", "waiting", "declined", "noop"]).optional(),
+    rpcResult: z.string().optional(),
+  });
+
+  async respondConsentById(
+    consentId: string,
+    decision: ReunionDecision,
+    channel: ChannelIdentity,
+  ): Promise<RespondByIdOutcome> {
+    // POST /consent/:id/respond: resuelve UNA sesión específica que el dueño eligió desde
+    // el botón inline (LOW-2). Ante !res.ok (sesión inexistente/403/401) o red/parse
+    // devuelve 'unavailable' SIN lanzar: el adaptador muestra un mensaje idempotente y
+    // NUNCA reabre un "no" firme (#28). Nunca colgamos ni filtramos detalles internos.
+    try {
+      const res = await this.#fetch(
+        `${this.#baseUrl}/consent/${encodeURIComponent(consentId)}/respond`,
+        {
+          method: "POST",
+          // Ruta del Modelo B: incluye el secreto compartido x-bot-secret.
+          headers: this.#modelBHeaders(),
+          body: JSON.stringify({
+            decision,
+            channel: { plataforma: channel.plataforma, chatId: channel.chatId },
+          }),
+        },
+      );
+      if (!res.ok) return "unavailable";
+      const json: unknown = await res.json();
+      const parsed = HttpBackendClient.#respondByIdResponseSchema.safeParse(json);
+      if (!parsed.success) return "unavailable";
+      // Sin outcome explícito (anomalía): tratamos como idempotente ('noop'), nunca
+      // prometemos una conexión que no podemos confirmar.
+      return parsed.data.outcome ?? "noop";
+    } catch {
+      return "unavailable";
     }
   }
 

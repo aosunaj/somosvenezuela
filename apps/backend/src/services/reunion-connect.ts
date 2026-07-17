@@ -1,5 +1,12 @@
 import { isConnectableEstado } from "core";
-import type { ChannelLinkRepo, ConsentRepo, MatchRepo, NotificationRepo, PersonRepo } from "db";
+import type {
+  ChannelLinkRepo,
+  ConsentRepo,
+  MatchRepo,
+  NotificationRepo,
+  PersonRepo,
+  RelayRepo,
+} from "db";
 
 // Servicio de CONEXION de reencuentro persona<->persona (conversion Model A -> Model B).
 //
@@ -69,6 +76,7 @@ export interface ReunionConnectDeps {
     | "findDeclinedBetween"
     | "markConsentExpired"
   >;
+  readonly relayRepo: Pick<RelayRepo, "findActiveRelayBetween">;
   readonly notificationRepo: Pick<NotificationRepo, "create">;
 }
 
@@ -147,6 +155,21 @@ export async function connectReunion(
   );
   if (declined !== null) {
     return { outcome: "declined_previously" };
+  }
+
+  // ── Par YA conectado (relay activo, LOW-1) ───────────────────────────────────
+  // Si ya existe un relay ACTIVO entre este buscador y este registrante, la conexion ya
+  // esta en curso: no abrimos otra consent ni re-notificamos. Guard por relay ACTIVO (no
+  // por both_accepted): si el par cerro el relay con /cancelar, un re-reporte legitimo SI
+  // debe poder reconectar. Va DESPUES de findDeclinedBetween para no romper la proteccion
+  // del "no". Outcome idempotente 'queued', igual que el caso pending (sin
+  // consentSessionId: no se abre ninguna consent nueva).
+  const activeRelay = await deps.relayRepo.findActiveRelayBetween(
+    input.buscadorChannelId,
+    registrantChannelId,
+  );
+  if (activeRelay !== null) {
+    return { outcome: "queued" };
   }
 
   // ── Abrir la sesion de consentimiento bilateral (buscador=searcher, registrante). ──

@@ -146,6 +146,7 @@ export async function buildApp(
     secureDeleteRepo: deps.secureDeleteRepo,
     matchRepo: deps.matchRepo,
     consentRepo: deps.consentRepo,
+    relayRepo: deps.relayRepo,
     notificationRepo: deps.notificationRepo,
     botSecret: deps.botSecret,
   });
@@ -171,6 +172,7 @@ export async function buildApp(
     matchRepo: deps.matchRepo,
     personRepo: deps.personRepo,
     consentRepo: deps.consentRepo,
+    relayRepo: deps.relayRepo,
     notificationRepo: deps.notificationRepo,
   });
   // Consentimiento bilateral Model B (consent_sessions / relay_sessions).
@@ -189,6 +191,7 @@ export async function buildApp(
     secureDeleteRepo: deps.secureDeleteRepo,
     matchRepo: deps.matchRepo,
     consentRepo: deps.consentRepo,
+    relayRepo: deps.relayRepo,
     notificationRepo: deps.notificationRepo,
     channelLinkRepo: deps.channelLinkRepo,
     // Secreto compartido bot<->backend (Modelo B): la ruta /rescatado lo exige.

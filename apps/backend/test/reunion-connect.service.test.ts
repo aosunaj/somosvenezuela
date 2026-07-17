@@ -33,6 +33,8 @@ interface Overrides {
   pendingBetween?: { consentId: string } | null;
   /** consent_session DECLINADA previa entre buscador y registrante (protección del "no"). */
   declinedBetween?: { consentId: string } | null;
+  /** relay ACTIVO existente entre buscador y registrante (par ya conectado, LOW-1). */
+  activeRelayBetween?: { relayId: string } | null;
   throwOn?: "consent" | "accept" | "notify";
 }
 
@@ -70,6 +72,10 @@ function makeDeps(overrides: Overrides = {}): ReunionConnectDeps {
         return "accepted_one";
       }),
       markConsentExpired: vi.fn().mockResolvedValue(undefined),
+    },
+    relayRepo: {
+      // LOW-1: por defecto el par NO esta conectado (sin relay activo previo).
+      findActiveRelayBetween: vi.fn().mockResolvedValue(overrides.activeRelayBetween ?? null),
     },
     notificationRepo: {
       create: vi.fn().mockImplementation(async () => {
@@ -318,6 +324,42 @@ describe("connectReunion — protección del 'no' (declined previo entre buscado
     // ...pero NO se reconecta: sin consent nuevo, sin re-notificar al registrante.
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+});
+
+// ── Par YA conectado (relay activo, LOW-1) ───────────────────────────────────
+//
+// Si el buscador y el registrante YA tienen un relay ACTIVO, la conexión ya está en
+// curso: un re-reporte no debe abrir otra consent ni re-notificar. findPending/
+// findDeclinedBetween solo ven consent_sessions; una vez aceptada (both_accepted) el par
+// queda fuera de su radar, así que findActiveRelayBetween cierra el hueco.
+
+describe("connectReunion — par YA conectado (relay activo, LOW-1)", () => {
+  it("si ya hay un relay ACTIVO entre buscador y registrante → queued; NO abre consent, NO notifica", async () => {
+    const deps = makeDeps({ activeRelayBetween: { relayId: "f0000000-0000-4000-8000-0000000000ab" } });
+
+    const result = await connectReunion(deps, makeInput());
+
+    expect(result.outcome).toBe("queued");
+    expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+    // El guard consulta el par (buscador, registrante).
+    expect(deps.relayRepo.findActiveRelayBetween).toHaveBeenCalledWith(
+      BUSCADOR_CHANNEL_ID,
+      REGISTRANTE_CHANNEL_ID,
+    );
+  });
+
+  it("el guard de relay activo va DESPUES del de declined (un 'no' firme sigue cortando antes)", async () => {
+    const deps = makeDeps({
+      declinedBetween: { consentId: CONSENT_ID },
+      activeRelayBetween: { relayId: "f0000000-0000-4000-8000-0000000000ab" },
+    });
+
+    const result = await connectReunion(deps, makeInput());
+
+    expect(result.outcome).toBe("declined_previously");
+    expect(deps.relayRepo.findActiveRelayBetween).not.toHaveBeenCalled();
   });
 });
 

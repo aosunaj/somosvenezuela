@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ConsentRepo, NotificationRepo, AuditRepo } from "db";
 import {
   respondConsent,
+  RESPOND_CONSENT_OUTCOME,
   type RespondConsentDeps,
   type RespondConsentInput,
 } from "../src/services/consent.js";
@@ -56,7 +57,9 @@ function makeDeps(
 } {
   const consentRepo: FakeConsentRepo = {
     acceptConsent: vi.fn().mockResolvedValue(rpcResult),
-    declineConsent: vi.fn().mockResolvedValue(undefined),
+    // Default: la fila SÍ estaba 'pending' y el decline la afectó de verdad (regresión
+    // del comportamiento legítimo). Los tests del BLOCKER fix sobrescriben a 'no_op'.
+    declineConsent: vi.fn().mockResolvedValue("declined"),
   };
   const notificationRepo: FakeNotifRepo = {
     create: vi.fn().mockResolvedValue({ id: "notif-x" }),
@@ -218,5 +221,40 @@ describe("respondConsent — decline path", () => {
     await respondConsent(deps, makeInput({ action: "decline", party: "registrant" }));
 
     expect(deps.consentRepo.declineConsent).toHaveBeenCalledWith(CONSENT_ID);
+  });
+});
+
+// BLOCKER fix: un botón de rechazo viejo (LOW-2, csnt:rej:<id>) tocado sobre una sesión
+// que YA NO está 'pending' (p. ej. avanzó a 'both_accepted' con relay activo) NO debe
+// notificar un rechazo falso, ni auditar como declined, ni reportar DECLINED al bot.
+describe("respondConsent — decline sobre sesión YA NO pending (declineConsent → no_op)", () => {
+  it("devuelve NOOP (no DECLINED) cuando declineConsent no afectó ninguna fila", async () => {
+    const deps = makeDeps("accepted_one");
+    deps.consentRepo.declineConsent.mockResolvedValue("no_op");
+
+    const outcome = await respondConsent(
+      deps,
+      makeInput({ action: "decline", party: "registrant" }),
+    );
+
+    expect(outcome).toBe(RESPOND_CONSENT_OUTCOME.NOOP);
+  });
+
+  it("NO notifica al otro lado (evita el 'la otra parte ha declinado' FALSO sobre un relay activo)", async () => {
+    const deps = makeDeps("accepted_one");
+    deps.consentRepo.declineConsent.mockResolvedValue("no_op");
+
+    await respondConsent(deps, makeInput({ action: "decline", party: "registrant" }));
+
+    expect(deps.notificationRepo.create).not.toHaveBeenCalled();
+  });
+
+  it("NO audita un cambio de estado a 'declined' (no hubo cambio real)", async () => {
+    const deps = makeDeps("accepted_one");
+    deps.consentRepo.declineConsent.mockResolvedValue("no_op");
+
+    await respondConsent(deps, makeInput({ action: "decline", party: "registrant" }));
+
+    expect(deps.auditRepo.writeConsentStateChange).not.toHaveBeenCalled();
   });
 });

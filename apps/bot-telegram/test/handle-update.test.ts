@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BUTTON } from "core";
+import { BUTTON, RESCUE } from "core";
 import { handleUpdate, type UpdateDeps } from "../src/handle-update.js";
 import { InMemorySessionStore } from "../src/session-store.js";
 import {
@@ -847,6 +847,156 @@ describe("owner-accept loop Model B: el dueno responde /aceptar | /rechazar", ()
     // Model B lanzo → fallback al Model A.
     expect(backend.reunionConsentCalls).toHaveLength(1);
     expect(transport.allText()).toContain("Gracias");
+  });
+});
+
+describe("LOW-2: el dueño con VARIAS pendientes ELIGE cuál con un botón inline", () => {
+  const PENDING = [
+    { consentId: "aaaaaaaa-0000-4000-8000-000000000001", createdAt: "2026-07-10T10:00:00.000Z" },
+    { consentId: "bbbbbbbb-0000-4000-8000-000000000002", createdAt: "2026-07-10T11:00:00.000Z" },
+  ] as const;
+
+  /** Update de Telegram con un callback_query (toque de botón inline). */
+  function callbackUpdate(data: string, updateId = 1): unknown {
+    return {
+      update_id: updateId,
+      callback_query: {
+        id: `cbq-${updateId}`,
+        from: { id: CHAT, is_bot: false, first_name: "Test" },
+        message: { message_id: 1, chat: { id: CHAT, type: "private" } },
+        data,
+      },
+    };
+  }
+
+  it("/aceptar con varias (ambiguous) → un botón inline por solicitud (csnt:acc:<id>), sin resolver ni caer al Model A", async () => {
+    const backend = new FakeBackend({
+      consentByChannelOutcome: "ambiguous",
+      consentByChannelPending: PENDING,
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    // Se consultó al backend (accept) pero NO se resolvió ninguna a ciegas.
+    expect(backend.consentByChannelCalls[0]?.action).toBe("accept");
+    expect(backend.respondConsentByIdCalls).toHaveLength(0);
+    // NO cae al Model A (la sesión Model B ya se atendió, mostrando la elección).
+    expect(backend.reunionConsentCalls).toHaveLength(0);
+    // Se envió UN teclado inline con un botón por solicitud.
+    expect(transport.inlineSent).toHaveLength(1);
+    const buttons = transport.inlineSent[0]!.rows.flat();
+    expect(buttons.map((b) => b.callbackData)).toEqual([
+      "csnt:acc:aaaaaaaa-0000-4000-8000-000000000001",
+      "csnt:acc:bbbbbbbb-0000-4000-8000-000000000002",
+    ]);
+    // callback_data dentro del límite de 64 bytes de Telegram.
+    expect(buttons.every((b) => b.callbackData.length <= 64)).toBe(true);
+    // Labels SIN PII (nada de nombres/edad/zona): solo "Solicitud N · <tiempo>".
+    expect(buttons.every((b) => b.text.startsWith("Solicitud"))).toBe(true);
+  });
+
+  it("/rechazar con varias (ambiguous) → botones csnt:rej:<id> (no rechaza ninguna a ciegas)", async () => {
+    const backend = new FakeBackend({
+      consentByChannelOutcome: "ambiguous",
+      consentByChannelPending: PENDING,
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/rechazar");
+
+    expect(backend.consentByChannelCalls[0]?.action).toBe("reject");
+    expect(backend.respondConsentByIdCalls).toHaveLength(0);
+    const buttons = transport.inlineSent[0]!.rows.flat();
+    expect(buttons.map((b) => b.callbackData)).toEqual([
+      "csnt:rej:aaaaaaaa-0000-4000-8000-000000000001",
+      "csnt:rej:bbbbbbbb-0000-4000-8000-000000000002",
+    ]);
+  });
+
+  it("callback csnt:acc:<id> → resuelve ESA sesión por id (aceptado) y avisa que quedaron conectados", async () => {
+    const backend = new FakeBackend({ respondByIdOutcome: "relay_opened" });
+    const { deps, transport } = makeDeps(backend);
+
+    await handleUpdate(callbackUpdate("csnt:acc:aaaaaaaa-0000-4000-8000-000000000001"), deps);
+
+    expect(backend.respondConsentByIdCalls).toHaveLength(1);
+    expect(backend.respondConsentByIdCalls[0]).toEqual({
+      consentId: "aaaaaaaa-0000-4000-8000-000000000001",
+      decision: "aceptado",
+      channel: { plataforma: "telegram", chatId: String(CHAT) },
+    });
+    expect(transport.allText().toLowerCase()).toContain("quedaron conectados");
+    // El spinner del botón se apaga (ACK).
+    expect(transport.answeredCallbacks.length).toBeGreaterThan(0);
+  });
+
+  it("callback csnt:rej:<id> → resuelve ESA sesión por id (rechazado) y confirma sin compartir", async () => {
+    const backend = new FakeBackend({ respondByIdOutcome: "declined" });
+    const { deps, transport } = makeDeps(backend);
+
+    await handleUpdate(callbackUpdate("csnt:rej:bbbbbbbb-0000-4000-8000-000000000002"), deps);
+
+    expect(backend.respondConsentByIdCalls[0]).toEqual({
+      consentId: "bbbbbbbb-0000-4000-8000-000000000002",
+      decision: "rechazado",
+      channel: { plataforma: "telegram", chatId: String(CHAT) },
+    });
+    expect(transport.allText()).toContain("No compartiremos tu contacto");
+  });
+
+  it("callback de una sesión ya resuelta/expirada (unavailable) → mensaje idempotente amable, sin RESCUE ni filtrar internos", async () => {
+    const backend = new FakeBackend({ respondByIdOutcome: "unavailable" });
+    const { deps, transport } = makeDeps(backend);
+
+    await handleUpdate(callbackUpdate("csnt:acc:aaaaaaaa-0000-4000-8000-000000000001"), deps);
+
+    expect(backend.respondConsentByIdCalls).toHaveLength(1);
+    const text = transport.allText();
+    expect(text).toMatch(/ya (fue|no)|atendid|expir/i);
+    // La red de seguridad no se dispara: el callback fue manejado, no cae en silencio/RESCUE.
+    expect(text).not.toContain(RESCUE);
+  });
+
+  // BLOCKER fix: un botón `csnt:rej:<id>` VIEJO tocado sobre una sesión que ya avanzó
+  // (both_accepted/declined/expired) devuelve 'noop' — el bot NO debe mostrar "rechazado".
+  it("callback csnt:rej:<id> sobre una sesión YA resuelta (noop) → mensaje idempotente amable, NO 'rechazado'", async () => {
+    const backend = new FakeBackend({ respondByIdOutcome: "noop" });
+    const { deps, transport } = makeDeps(backend);
+
+    await handleUpdate(callbackUpdate("csnt:rej:bbbbbbbb-0000-4000-8000-000000000002"), deps);
+
+    expect(backend.respondConsentByIdCalls).toHaveLength(1);
+    const text = transport.allText();
+    expect(text).toMatch(/ya (fue|no)|atendid|expir/i);
+    expect(text).not.toContain("No compartiremos tu contacto");
+  });
+
+  // MEDIUM fix: cuando el backend indica `truncated` (lista topada), el mensaje
+  // ambiguous avisa (sin PII) que hay más solicitudes que las mostradas.
+  it("/aceptar con varias Y truncated:true → avisa que hay más solicitudes ademas de las mostradas", async () => {
+    const backend = new FakeBackend({
+      consentByChannelOutcome: "ambiguous",
+      consentByChannelPending: PENDING,
+      consentByChannelTruncated: true,
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    expect(transport.inlineSent[0]?.text).toContain("mas solicitudes");
+  });
+
+  it("/aceptar con varias y SIN truncated → no añade el aviso de más solicitudes (regresión)", async () => {
+    const backend = new FakeBackend({
+      consentByChannelOutcome: "ambiguous",
+      consentByChannelPending: PENDING,
+    });
+    const { deps, transport } = makeDeps(backend);
+
+    await send(deps, CHAT, "/aceptar");
+
+    expect(transport.inlineSent[0]?.text).not.toContain("mas solicitudes");
   });
 });
 

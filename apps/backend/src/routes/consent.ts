@@ -3,7 +3,7 @@ import { plataformaCanalSchema } from "core";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import type { AppDeps } from "../deps.js";
-import type { ConsentParty } from "db";
+import { FIND_ALL_PENDING_LIMIT, type ConsentParty } from "db";
 import { respondConsent, RESPOND_CONSENT_OUTCOME } from "../services/consent.js";
 import { sweepExpiredConsents } from "../services/sweep.js";
 import { apiError } from "../errors.js";
@@ -58,7 +58,14 @@ const DECISION_TO_ACTION = {
 } as const;
 
 const respondResponseSchema = z
-  .object({ ok: z.literal(true), rpcResult: z.string().optional() })
+  .object({
+    ok: z.literal(true),
+    // Outcome del servicio, para que el bot muestre el mensaje correcto cuando el dueño
+    // resuelve UNA sesión por id (LOW-2, botón inline): relay_opened / waiting / declined
+    // / noop (idempotente: la sesión ya estaba resuelta o declinada; NO se reabre, #28).
+    outcome: z.enum(["relay_opened", "waiting", "declined", "noop"]).optional(),
+    rpcResult: z.string().optional(),
+  })
   .strict();
 
 // ── by-channel owner-accept loop (Model B) ──────────────────────────────────
@@ -96,15 +103,37 @@ export const respondByChannelBodySchema = z
   .strict();
 
 /**
+ * Referencia SIN PII de una consent_session pendiente, para que el dueño elija cuál
+ * resolver cuando tiene varias (LOW-2). Solo id + createdAt; nunca nombres/edad/zona/teléfono.
+ */
+const pendingConsentRefSchema = z
+  .object({ consentId: z.string(), createdAt: z.string() })
+  .strict();
+
+/**
  * Outcome del by-channel loop, sin PII:
  *   - relay_opened : ambos aceptaron; el relay quedó abierto (el bot: "quedaron conectados").
  *   - waiting      : el dueño aceptó pero falta la otra parte (el bot: "esperando").
  *   - declined     : el dueño rechazó; nada se comparte.
  *   - none         : no había una consent_session Model B pendiente para este canal
  *                    (el bot cae al flujo Model A sin cambios).
+ *   - ambiguous    : el dueño tiene VARIAS pendientes a la vez (LOW-2). NO se resuelve
+ *                    ninguna a ciegas: se devuelve la lista (sin PII) para que ELIJA cuál
+ *                    con un botón inline. Aplica tanto a aceptar como a rechazar (rechazar
+ *                    la equivocada violaría "un 'no' es final", #28).
  */
 const respondByChannelResponseSchema = z
-  .object({ outcome: z.enum(["relay_opened", "waiting", "declined", "none"]) })
+  .object({
+    outcome: z.enum(["relay_opened", "waiting", "declined", "none", "ambiguous"]),
+    // Solo presente cuando outcome === 'ambiguous'.
+    pending: z.array(pendingConsentRefSchema).optional(),
+    // MEDIUM fix: solo presente cuando outcome === 'ambiguous' Y la lista llegó al tope
+    // FIND_ALL_PENDING_LIMIT de findAllPendingByRegistrantChannel — señal explícita de
+    // que hay MÁS solicitudes que las mostradas (el dueño no ve todas). El backend es la
+    // única fuente de verdad del tope (evita duplicar el número mágico en el bot); sin
+    // PII, es solo un booleano.
+    truncated: z.boolean().optional(),
+  })
   .strict();
 
 const sweepBodySchema = z.object({ serviceToken: z.string() }).strict();
@@ -169,7 +198,11 @@ export function registerConsentRoutes(app: FastifyInstance, deps: AppDeps): void
           .send(apiError("forbidden", "Este canal no participa en la sesión."));
       }
 
-      await respondConsent(
+      // Devolvemos el outcome del servicio para que el bot muestre el mensaje correcto
+      // cuando el dueño resuelve UNA sesión por id desde un botón inline (LOW-2). Un
+      // accept sobre una sesión ya resuelta/declinada devuelve 'noop': el bot lo traduce a
+      // un mensaje idempotente y NUNCA reabre un "no" firme (#28).
+      const outcome = await respondConsent(
         {
           consentRepo: deps.consentRepo,
           notificationRepo: deps.notificationRepo,
@@ -185,7 +218,7 @@ export function registerConsentRoutes(app: FastifyInstance, deps: AppDeps): void
         },
       );
 
-      return reply.code(200).send({ ok: true });
+      return reply.code(200).send({ ok: true, outcome });
     },
   });
 
@@ -223,17 +256,43 @@ export function registerConsentRoutes(app: FastifyInstance, deps: AppDeps): void
         return reply.code(200).send({ outcome: "none" });
       }
 
-      // 2) Buscar la consent_session PENDIENTE donde este canal es el registrante y
-      //    aún no aceptó. Sin sesión → 'none'.
-      const pending = await deps.consentRepo.findPendingByRegistrantChannel(
+      // 2) Contar TODAS las sesiones PENDIENTES donde este canal es el registrante y aún
+      //    no aceptó (LOW-2). Un dueño puede tener varias a la vez (varios finders reportan
+      //    a la misma entidad, o registró varias). Sin ninguna → 'none' (cae al Model A).
+      const pendingList = await deps.consentRepo.findAllPendingByRegistrantChannel(
         registrantChannelId,
       );
-      if (pending === null) {
+      if (pendingList.length === 0) {
         return reply.code(200).send({ outcome: "none" });
       }
 
-      // 3) Cargar las dos partes de la sesión (para el routing de notificaciones del
-      //    servicio). Carrera: si desapareció entre 1 y 2 → 'none'.
+      // 2b) VARIAS pendientes: el dueño DEBE elegir cuál con un botón inline. NO resolvemos
+      //     ninguna a ciegas — aceptar la equivocada conectaría a la persona errónea, y
+      //     rechazar la equivocada violaría "un 'no' es final" (#28). Devolvemos la lista
+      //     SIN PII (solo consentId + createdAt) tanto para aceptar como para rechazar.
+      if (pendingList.length > 1) {
+        // MEDIUM fix: la query en sí está topada a FIND_ALL_PENDING_LIMIT, así que
+        // llegar exactamente a esa cantidad es la señal de que probablemente hay MÁS
+        // pendientes sin mostrar. Solo se incluye `truncated` cuando es true (igual que
+        // `pending`, que solo viaja con 'ambiguous'): mantiene el contrato mínimo y el
+        // bot añade el aviso cálido sin PII solo cuando corresponde.
+        const truncated = pendingList.length >= FIND_ALL_PENDING_LIMIT;
+        return reply.code(200).send({
+          outcome: "ambiguous",
+          pending: pendingList.map((p) => ({
+            consentId: p.consentId,
+            createdAt: p.createdAt,
+          })),
+          ...(truncated ? { truncated: true } : {}),
+        });
+      }
+
+      // 3) Exactamente UNA pendiente → se resuelve sin fricción (mismo flujo de hoy).
+      //    Cargar las dos partes (para el routing de notificaciones del servicio).
+      const pending = pendingList[0];
+      if (pending === undefined) {
+        return reply.code(200).send({ outcome: "none" });
+      }
       const parties = await deps.consentRepo.getConsentParties(pending.consentId);
       if (parties === null) {
         return reply.code(200).send({ outcome: "none" });
