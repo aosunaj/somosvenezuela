@@ -335,23 +335,32 @@ export function createConsentRepo(client: DbClient): ConsentRepo {
       consentId: string,
       party: ConsentParty,
     ): Promise<ConsentRpcResult> {
-      const { data, error } = await (client
-        .rpc("accept_consent_and_open_relay", {
-          p_consent_id: consentId,
-          p_party: party,
-        })
-        .select() as unknown as Promise<{ data: Array<{ result: string }>; error: { message: string; code?: string } | null }>);
+      // accept_consent_and_open_relay está declarada RETURNS text (escalar): devuelve
+      // 'no_op' | 'accepted_one' | 'both_accepted'. Para una función escalar, PostgREST
+      // responde el valor PELADO y supabase-js lo expone directamente en `data` (un
+      // string) — NO envuelto en una fila. Por eso NO se usa `.select()` aquí (eso es
+      // para RETURNS TABLE, como closeRelaysAndDeleteContact). El código previo hacía
+      // `.select()` y leía `data[0].result`, que en un escalar es undefined → lanzaba
+      // "respuesta vacía" y devolvía 500 AUNQUE el UPDATE de la BD sí se aplicaba
+      // (searcher/registrant_accepted quedaba en true, relay abierto): el flujo Model B
+      // completo estaba roto en prod. Ver rpc.test.ts (forma escalar real).
+      const { data, error } = await (client.rpc("accept_consent_and_open_relay", {
+        p_consent_id: consentId,
+        p_party: party,
+      }) as unknown as Promise<{
+        data: ConsentRpcResult | null;
+        error: { message: string; code?: string } | null;
+      }>);
 
       if (error) {
         throw new DbError(`accept_consent_and_open_relay falló: ${error.message}`, error.code);
       }
 
-      const result = data?.[0]?.result as ConsentRpcResult | undefined;
-      if (!result) {
+      if (!data) {
         throw new DbError("accept_consent_and_open_relay: respuesta vacía de la BD");
       }
 
-      return result;
+      return data;
     },
 
     async closeRelaysAndDeleteContact(contactId: string): Promise<CloseRelayRow[]> {
