@@ -26,8 +26,16 @@ interface RpcCall {
 }
 
 interface FakeRpcOptions {
-  /** Result data to return for rpc calls. Default: []. */
-  data?: unknown[];
+  /**
+   * Result data supabase-js resolves for the rpc call. Its SHAPE MUST MIRROR
+   * PostgREST's real wire format:
+   *   - scalar-returning fn (RETURNS text, e.g. accept_consent_and_open_relay)
+   *     → the bare scalar (a string), NOT wrapped in a row.
+   *   - table-returning fn (RETURNS TABLE, e.g. close_relays_and_delete_contact)
+   *     → an array of row objects.
+   * Default: []. Faking the wrong shape is exactly what hid the acceptConsent 500.
+   */
+  data?: unknown;
   /** Error to return (null = none). */
   error?: { message: string; code?: string } | null;
 }
@@ -39,14 +47,21 @@ interface FakeRpcOptions {
 function makeFakeRpcClient(opts: FakeRpcOptions = {}): {
   client: DbClient;
   rpcCalls: RpcCall[];
+  /** true if `.select()` was chained after `.rpc()`. For a scalar-returning fn this
+   *  must stay false: `.select()` on a scalar is what produced the prod 500. */
+  selectChained: () => boolean;
 } {
   const rpcCalls: RpcCall[] = [];
   const data = opts.data ?? [];
   const error = opts.error ?? null;
+  let selectWasChained = false;
 
   const builder = {
-    select: () => builder,
-    then: (resolve: (v: { data: unknown[]; error: unknown }) => unknown) =>
+    select: () => {
+      selectWasChained = true;
+      return builder;
+    },
+    then: (resolve: (v: { data: unknown; error: unknown }) => unknown) =>
       resolve({ data, error }),
   };
 
@@ -58,7 +73,7 @@ function makeFakeRpcClient(opts: FakeRpcOptions = {}): {
     from: () => ({ select: () => ({ eq: () => ({ single: () => Promise.resolve({ data: null, error: null }) }) }) }),
   } as unknown as DbClient;
 
-  return { client, rpcCalls };
+  return { client, rpcCalls, selectChained: () => selectWasChained };
 }
 
 // ── Tests — accept_consent_and_open_relay ──────────────────────────────────
@@ -68,7 +83,7 @@ describe("accept_consent_and_open_relay — concurrent double-accept guard", () 
 
   it("calls rpc with correct fn name and params for searcher accept", async () => {
     const { client, rpcCalls } = makeFakeRpcClient({
-      data: [{ result: "accepted_one" }],
+      data: "accepted_one",
     });
     const repo = createConsentRepo(client);
 
@@ -82,9 +97,22 @@ describe("accept_consent_and_open_relay — concurrent double-accept guard", () 
     });
   });
 
+  it("does NOT chain .select() on the scalar RPC (regression: .select()+data[0] gave 500)", async () => {
+    // accept_consent_and_open_relay RETURNS text (scalar): PostgREST returns the bare
+    // value in `data`. Chaining .select() and reading data[0].result yields undefined →
+    // the repo threw "respuesta vacía" and returned 500 in prod even though the DB
+    // UPDATE succeeded. This locks the scalar-RPC read against re-introducing .select().
+    const { client, selectChained } = makeFakeRpcClient({ data: "accepted_one" });
+    const repo = createConsentRepo(client);
+
+    await repo.acceptConsent(CONSENT_ID, "searcher");
+
+    expect(selectChained()).toBe(false);
+  });
+
   it("returns 'both_accepted' when both parties have accepted (relay opened)", async () => {
     const { client } = makeFakeRpcClient({
-      data: [{ result: "both_accepted" }],
+      data: "both_accepted",
     });
     const repo = createConsentRepo(client);
 
@@ -96,7 +124,7 @@ describe("accept_consent_and_open_relay — concurrent double-accept guard", () 
   it("returns 'no_op' when second concurrent accept hits the expired/resolved guard", async () => {
     // Simulates the second concurrent accept finding the row already resolved
     const { client } = makeFakeRpcClient({
-      data: [{ result: "no_op" }],
+      data: "no_op",
     });
     const repo = createConsentRepo(client);
 
@@ -107,7 +135,7 @@ describe("accept_consent_and_open_relay — concurrent double-accept guard", () 
 
   it("returns 'accepted_one' when only one party has accepted so far", async () => {
     const { client } = makeFakeRpcClient({
-      data: [{ result: "accepted_one" }],
+      data: "accepted_one",
     });
     const repo = createConsentRepo(client);
 
