@@ -975,7 +975,7 @@ describe("flujo reencuentro (buscador elige)", () => {
     expect(joinReplies(done).toLowerCase()).toContain("no pudimos");
   });
 
-  it("resultado 'human_review' (estado no conectable, p. ej. fallecida) deriva a revision humana sin prometer auto-conexion", () => {
+  it("resultado 'human_review' (estado no conectable, p. ej. fallecida) da copy honesta sin nombrar equipo ni prometer contacto", () => {
     const choosing = untilChoosing();
     const requesting = step(choosing.state, text("1"));
     const done = step(requesting.state, {
@@ -984,8 +984,43 @@ describe("flujo reencuentro (buscador elige)", () => {
     });
     expect(done.state).toEqual({ flow: "idle" });
     const txt = joinReplies(done).toLowerCase();
-    expect(txt).toContain("revision");
+    // Copy HONESTA: deriva a emergencias, sin inventar un equipo humano ni prometer contacto.
+    expect(txt).toContain("servicios de emergencia");
+    expect(txt).not.toContain("nuestro equipo");
+    expect(txt).not.toContain("nos pondremos en contacto");
+    // GENERICO a proposito: no revela el motivo (menor/fallecida) — mismo criterio que el
+    // oraculo de correlacion del consentimiento declinado.
+    expect(txt).not.toContain("fallecida");
+    expect(txt).not.toContain("menor");
     // Nunca revela telefono ni promete conexion automatica.
+    expect(serializeAll(done)).not.toContain("telefono");
+  });
+
+  it("resultado 'self_registered' avisa honestamente que el buscador registro a la persona", () => {
+    const choosing = untilChoosing();
+    const requesting = step(choosing.state, text("1"));
+    const done = step(requesting.state, {
+      kind: "effect_result",
+      result: { type: "request_reunion", status: "self_registered" },
+    });
+    expect(done.state).toEqual({ flow: "idle" });
+    const txt = joinReplies(done).toLowerCase();
+    expect(txt).toContain("registraste");
+    expect(txt).not.toContain("nuestro equipo");
+    expect(serializeAll(done)).not.toContain("telefono");
+  });
+
+  it("resultado 'owner_unreachable' avisa honestamente que no hay via para contactar a quien registro", () => {
+    const choosing = untilChoosing();
+    const requesting = step(choosing.state, text("1"));
+    const done = step(requesting.state, {
+      kind: "effect_result",
+      result: { type: "request_reunion", status: "owner_unreachable" },
+    });
+    expect(done.state).toEqual({ flow: "idle" });
+    const txt = joinReplies(done).toLowerCase();
+    expect(txt).toContain("no pudimos contactar");
+    expect(txt).not.toContain("nuestro equipo");
     expect(serializeAll(done)).not.toContain("telefono");
   });
 
@@ -1523,9 +1558,12 @@ describe("flujo rescatado — rama ENCONTRADOR (intent 'found')", () => {
 
   it.each([
     ["queued", "notificamos"],
-    ["human_review", "revision"],
+    // Copy HONESTA: sin "equipo" ni promesas de contacto; deriva a emergencias si urge.
+    ["human_review", "servicios de emergencia"],
     ["consent_pending", "en curso"],
-    ["operator_queue", "derivado"],
+    // Split de la antigua cola de operador en dos mensajes honestos y distintos.
+    ["self_registered", "registraste"],
+    ["owner_unreachable", "no pudimos contactar"],
     ["failed", "no pudimos"],
     // FIX C (judgment-day): estado dedicado para canales sin paridad HTTP (hoy,
     // WhatsApp). Copy honesta, sin insinuar un reintento que jamas va a funcionar.

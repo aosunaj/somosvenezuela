@@ -70,9 +70,12 @@ describe("rama ENCONTRADOR end-to-end: person_rescued -> busqueda -> elegir -> c
   it("muestra la copy correspondiente para cada status devuelto por el backend", async () => {
     const cases = [
       { status: "queued" as const, fragment: /notificamos/i },
-      { status: "human_review" as const, fragment: /revision/i },
+      // Copy HONESTA: sin "equipo" ni promesas de contacto; deriva a emergencias.
+      { status: "human_review" as const, fragment: /servicios de emergencia/i },
       { status: "consent_pending" as const, fragment: /en curso/i },
-      { status: "operator_queue" as const, fragment: /derivado/i },
+      // Split de la antigua cola de operador en dos mensajes honestos y distintos.
+      { status: "self_registered" as const, fragment: /registraste/i },
+      { status: "owner_unreachable" as const, fragment: /no pudimos contactar/i },
     ];
     for (const { status, fragment } of cases) {
       const backend = new FakeBackend({

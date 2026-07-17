@@ -701,6 +701,10 @@ function stepSearch(state: SearchState, input: FlowInput): StepResult {
         requested: M.REUNION_REQUESTED,
         minor: M.REUNION_MINOR_BLOCKED,
         human_review: M.REUNION_HUMAN_REVIEW,
+        // Reusa la copy honesta del flujo "lo encontré" (misma capa de mensajes): el
+        // texto es identico en ambos flujos y con una unica fuente evitamos drift.
+        self_registered: M.FOUND_SELF_REGISTERED,
+        owner_unreachable: M.FOUND_OWNER_UNREACHABLE,
         failed: M.REUNION_REQUEST_FAILED,
       };
       const message = REUNION_REQUEST_MESSAGES[input.result.status];

@@ -71,13 +71,21 @@ export type PublicPetResult = PublicPet & { readonly score?: number };
 /**
  * Estado de la solicitud de reencuentro que el backend devuelve al BUSCADOR. Espeja el
  * `request_reunion` de la maquina de `core`. NO transporta contacto (guardrail #1):
- *   - 'requested'     : se aviso a la otra parte; se espera su respuesta.
- *   - 'minor'         : la persona es menor; requiere entidad verificada (guardrail #2).
- *   - 'human_review'  : el estado de la persona (fallecida, caso ya resuelto, o
- *                       desconocido) impide la auto-conexion (Model B, guardrail #3).
- *   - 'failed'        : no se pudo iniciar. Generico, sin revelar si el registro existe.
+ *   - 'requested'        : se aviso a la otra parte; se espera su respuesta.
+ *   - 'minor'            : la persona es menor; requiere entidad verificada (guardrail #2).
+ *   - 'human_review'     : el estado de la persona (fallecida, caso ya resuelto, o
+ *                          desconocido) impide la auto-conexion (Model B, guardrail #3).
+ *   - 'self_registered'  : el buscador es el mismo que registro a la persona (nada que conectar).
+ *   - 'owner_unreachable': no hay una via para avisar a quien la registro.
+ *   - 'failed'           : no se pudo iniciar. Generico, sin revelar si el registro existe.
  */
-export type ReunionRequestStatus = "requested" | "minor" | "human_review" | "failed";
+export type ReunionRequestStatus =
+  | "requested"
+  | "minor"
+  | "human_review"
+  | "self_registered"
+  | "owner_unreachable"
+  | "failed";
 
 /** Decision del REGISTRANTE ante la solicitud de reencuentro (/conectar | /rechazar). */
 export type ReunionDecision = "aceptado" | "rechazado";
@@ -383,7 +391,8 @@ export type RescatadoStatus =
   | "queued"
   | "human_review"
   | "consent_pending"
-  | "operator_queue"
+  | "self_registered"
+  | "owner_unreachable"
   | "failed";
 
 /**

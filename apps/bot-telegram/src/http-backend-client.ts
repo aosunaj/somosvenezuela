@@ -95,7 +95,14 @@ const myPetsResponseSchema = z.object({
 
 /** Respuesta de POST /reunion/request: el estado de la solicitud (sin contacto). */
 const reunionRequestResponseSchema = z.object({
-  status: z.enum(["requested", "minor", "human_review", "failed"]),
+  status: z.enum([
+    "requested",
+    "minor",
+    "human_review",
+    "self_registered",
+    "owner_unreachable",
+    "failed",
+  ]),
 });
 
 /** Respuesta de POST /reunion/consent: el estado del consentimiento (sin contacto). */
@@ -682,7 +689,13 @@ export class HttpBackendClient implements BackendClient {
 
   /** Schema for POST /rescatado response. */
   static readonly #rescatadoResponseSchema = z.object({
-    outcome: z.enum(["queued", "human_review", "consent_pending", "operator_queue"]),
+    outcome: z.enum([
+      "queued",
+      "human_review",
+      "consent_pending",
+      "self_registered",
+      "owner_unreachable",
+    ]),
   });
 
   async reportRescatado(

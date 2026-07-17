@@ -153,9 +153,10 @@ const REUNION_ACCEPT_REQUESTED =
   "Gracias. Si la otra parte tambien acepta, les pondremos en contacto para reunirse. " +
   "Nadie comparte su contacto sin el si de ambos.";
 // LEGADO Model A: ya NO promete un envio automatico del contacto (ese intercambio
-// directo fue ELIMINADO, guardrail #1). Mensaje honesto: el equipo coordina despues.
+// directo fue ELIMINADO, guardrail #1). Copy HONESTA: por ahora no se puede completar
+// el contacto de forma automatica en este caso; no se inventa un equipo humano.
 const REUNION_ACCEPT_EXCHANGED =
-  "Gracias. Ambas partes aceptaron conectarse. Nuestro equipo coordinara el contacto de forma segura.";
+  "Ambas partes aceptaron conectarse. Por ahora no podemos completar el contacto de forma automatica en este caso. Gracias por confiar en SomosVenezuela.";
 const REUNION_REJECTED =
   "Entendido. No compartiremos tu contacto. Gracias por avisarnos.";
 const REUNION_NOTHING_PENDING =
@@ -1095,7 +1096,8 @@ async function executeEffect(
         // rama "lo encontré"). Reusa el mismo POST /rescatado. El backend resuelve al
         // DUENO desde la persona y AUTO-CONECTA por consentimiento bilateral + relay
         // (Model B), sin telefono, cuando el caso es seguro (outcome 'queued'); un caso
-        // gateado va a human_review/operator_queue. Sin dato de contacto (guardrail #1).
+        // gateado va a human_review, self_registered o owner_unreachable. Sin dato de
+        // contacto (guardrail #1).
         const status = await backend.reportRescatado(effect.personId, channel);
         return { type: "report_rescatado", status };
       } catch {

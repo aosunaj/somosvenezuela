@@ -46,12 +46,21 @@ export const rescatadoBodySchema = bodySchema;
 // NOTA (FIX HIGH, cierre de oráculo de correlación cross-record): 'declined_previously'
 // NUNCA se serializa en la respuesta HTTP (ver handler más abajo, que lo enmascara como
 // 'queued'). No forma parte de este enum a propósito, espejando el patrón de
-// routes/reunion.ts (que tampoco expone 'not_found'/'operator_queue'/
-// 'declined_previously' distinguibles al buscador).
+// routes/reunion.ts (que tampoco expone 'not_found'/'declined_previously' distinguibles
+// al buscador). 'self_registered' y 'owner_unreachable' SI se exponen distinguibles: cada
+// uno merece un mensaje honesto propio (finder=dueno vs dueno no localizable) y ninguno
+// filtra correlacion cross-record (el finder que es el dueno ya conoce su registro; el
+// "no localizable" no revela a quien pertenece).
 const responseSchema = z
   .object({
     ok: z.literal(true),
-    outcome: z.enum(["queued", "human_review", "consent_pending", "operator_queue"]),
+    outcome: z.enum([
+      "queued",
+      "human_review",
+      "consent_pending",
+      "self_registered",
+      "owner_unreachable",
+    ]),
   })
   .strict();
 

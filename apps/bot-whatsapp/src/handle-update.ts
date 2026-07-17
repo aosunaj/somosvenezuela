@@ -67,9 +67,10 @@ const REUNION_ACCEPT_REQUESTED =
   "Gracias. Si la otra parte tambien acepta, les pondremos en contacto para reunirse. " +
   "Nadie comparte su contacto sin el si de ambos.";
 // LEGADO Model A: ya NO promete un envio automatico del contacto (ese intercambio
-// directo fue ELIMINADO, guardrail #1). Mensaje honesto: el equipo coordina despues.
+// directo fue ELIMINADO, guardrail #1). Copy HONESTA: por ahora no se puede completar
+// el contacto de forma automatica en este caso; no se inventa un equipo humano.
 const REUNION_ACCEPT_EXCHANGED =
-  "Gracias. Ambas partes aceptaron conectarse. Nuestro equipo coordinara el contacto de forma segura.";
+  "Ambas partes aceptaron conectarse. Por ahora no podemos completar el contacto de forma automatica en este caso. Gracias por confiar en SomosVenezuela.";
 const REUNION_REJECTED =
   "Entendido. No compartiremos tu contacto. Gracias por avisarnos.";
 const REUNION_NOTHING_PENDING =

@@ -90,8 +90,8 @@ export type Effect =
   // aceptaba un id pegado a mano (comando retirado /reportar_rescatado); el backend
   // valida guards (menor, fallecida, consent-race) y notifica al REGISTRANTE para que
   // confirme. Solo transporta el id publico de la persona (guardrail #1): sin
-  // searchId, asi el backend enruta a revision humana (operator_queue) por diseno,
-  // ya que no hay una busqueda formal previa que correlacionar.
+  // searchId, asi el backend lo resuelve por su logica de routing (guards +
+  // auto-conexion) por diseno, ya que no hay una busqueda formal previa que correlacionar.
   | { readonly type: "report_rescatado"; readonly personId: string }
   // Slice 2 de mascotas ("lo encontré" de mascota): quien ENCONTRO una mascota se
   // conecta con su DUENO de forma AUTOMATICA (consentimiento bilateral + relay, sin
@@ -164,18 +164,23 @@ export type MarkFoundPetResult =
  * Resultado de `request_reunion`. Discrimina por `status` para que la maquina de un
  * mensaje cálido y adecuado SIN exponer contacto alguno (el intercambio real ocurre
  * despues, asincronamente, por notificacion tras el doble si):
- *   - 'requested'     : se aviso a la otra parte y se espera su respuesta.
- *   - 'minor'         : la persona es menor; requiere entidad verificada (guardrail #2).
- *   - 'human_review'  : el estado de la persona (p. ej. fallecida, o un caso ya resuelto)
- *                       impide la auto-conexion (Model B); un caso asi va SIEMPRE a
- *                       revision humana, nunca se auto-conecta (guardrail #3).
- *   - 'failed'        : no se pudo iniciar (no encontrada o error). Mensaje generico, sin
- *                       revelar si el registro existe ni de quien es (guardrail #1).
+ *   - 'requested'        : se aviso a la otra parte y se espera su respuesta.
+ *   - 'minor'            : la persona es menor; requiere entidad verificada (guardrail #2).
+ *   - 'human_review'     : el estado de la persona (p. ej. fallecida, o un caso ya resuelto)
+ *                          impide la auto-conexion (Model B); un caso asi va SIEMPRE a
+ *                          revision humana, nunca se auto-conecta (guardrail #3).
+ *   - 'self_registered'  : el buscador es el mismo que registro a la persona (nada que
+ *                          conectar); se lo decimos con honestidad.
+ *   - 'owner_unreachable': no hay una via para avisar a quien la registro; mensaje honesto.
+ *   - 'failed'           : no se pudo iniciar (no encontrada o error). Mensaje generico, sin
+ *                          revelar si el registro existe ni de quien es (guardrail #1).
  */
 export type RequestReunionResult =
   | { readonly type: "request_reunion"; readonly status: "requested" }
   | { readonly type: "request_reunion"; readonly status: "minor" }
   | { readonly type: "request_reunion"; readonly status: "human_review" }
+  | { readonly type: "request_reunion"; readonly status: "self_registered" }
+  | { readonly type: "request_reunion"; readonly status: "owner_unreachable" }
   | { readonly type: "request_reunion"; readonly status: "failed" };
 
 /**
@@ -225,7 +230,8 @@ export type ReportRescatadoResult =
   | { readonly type: "report_rescatado"; readonly status: "queued" }
   | { readonly type: "report_rescatado"; readonly status: "human_review" }
   | { readonly type: "report_rescatado"; readonly status: "consent_pending" }
-  | { readonly type: "report_rescatado"; readonly status: "operator_queue" }
+  | { readonly type: "report_rescatado"; readonly status: "self_registered" }
+  | { readonly type: "report_rescatado"; readonly status: "owner_unreachable" }
   | { readonly type: "report_rescatado"; readonly status: "failed" }
   // 'unavailable' (judgment-day FIX C): canal SIN paridad HTTP para este reporte
   // (hoy, WhatsApp — ver apps/bot-whatsapp/src/handle-update.ts). Distinto de
