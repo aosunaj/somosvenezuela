@@ -44,7 +44,8 @@ export type ReunionConnectOutcome =
   | "minor"
   | "human_review"
   | "declined_previously"
-  | "operator_queue"
+  | "self_registered"
+  | "owner_unreachable"
   | "not_found";
 
 export interface ReunionConnectResult {
@@ -92,7 +93,8 @@ export interface ReunionConnectDeps {
  *   - 'human_review'   : estado fuera de la allow-list (fallecida, caso ya resuelto, o
  *                        desconocido/null).
  *   - 'declined_previously': el registrante ya rechazo a este buscador; no se reabre.
- *   - 'operator_queue'  : registrante no localizable, o auto-conexion consigo mismo.
+ *   - 'self_registered' : el buscador es el mismo registrante de la persona (nada que conectar).
+ *   - 'owner_unreachable': el registrante no es localizable (sin contacto o sin canal).
  *   - 'not_found'       : no hay un match correlacionado entre este buscador y esta
  *                        persona.
  *
@@ -124,14 +126,14 @@ export async function connectReunion(
 
   // ── Resolver al REGISTRANTE (dueno de la persona). ───────────────────────────
   const registrantContactId = candidate.registrantContactId;
-  if (registrantContactId === null) return { outcome: "operator_queue" };
+  if (registrantContactId === null) return { outcome: "owner_unreachable" };
 
   const registrantChannelId =
     await deps.channelLinkRepo.findChannelIdByContact(registrantContactId);
-  if (registrantChannelId === null) return { outcome: "operator_queue" };
+  if (registrantChannelId === null) return { outcome: "owner_unreachable" };
 
   // Guarda de auto-conexion: si el buscador ES el registrante, no hay nada que conectar.
-  if (input.buscadorContactId === registrantContactId) return { outcome: "operator_queue" };
+  if (input.buscadorContactId === registrantContactId) return { outcome: "self_registered" };
 
   // ── Idempotencia / anti-spam ─────────────────────────────────────────────────
   const existing = await deps.consentRepo.findPendingBetween(

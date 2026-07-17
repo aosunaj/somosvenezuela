@@ -14,7 +14,7 @@ import type {
 // persona", Fase D). Espeja el Model B de MASCOTAS (services/pet-reunion.ts
 // connectFoundPet): conecta a quien ENCONTRO a una persona registrada (el buscador/
 // finder) con QUIEN LA REGISTRO (el registrante/dueno) de forma AUTOMATICA y sin
-// telefono. Antes este flujo moria en operator_queue (nunca se pasaba el canal del
+// telefono. Antes este flujo no podia conectar (nunca se pasaba el canal del
 // dueno); ahora resuelve al dueno desde la persona y auto-conecta cuando es seguro.
 //
 // GATES OBLIGATORIOS (van a human_review, NUNCA auto-conectan):
@@ -42,7 +42,8 @@ export type RescatadoOutcome =
   | "human_review"
   | "consent_pending"
   | "declined_previously"
-  | "operator_queue";
+  | "self_registered"
+  | "owner_unreachable";
 
 export interface RescatadoResult {
   readonly outcome: RescatadoOutcome;
@@ -94,7 +95,8 @@ export interface RescatadoDeps {
  *   - 'queued'             : consent abierto (o ya pendiente) y dueno notificado; se espera su /aceptar.
  *   - 'human_review'       : gate de menor (registrante o buscador) o fallecida.
  *   - 'declined_previously': el dueno ya rechazo a este finder; no se reabre ni se notifica.
- *   - 'operator_queue'     : dueno no localizable o auto-conexion consigo mismo.
+ *   - 'self_registered'    : el finder es el mismo dueno que registro a la persona (nada que conectar).
+ *   - 'owner_unreachable'  : el dueno no es localizable (sin contacto o sin canal para avisarle).
  *
  * Un fallo transitorio (red/BD) tras abrir el consent EXPIRA la sesion huerfana y
  * propaga; el adaptador (bot) lo traduce a un mensaje de "reintenta", nunca crashea al
@@ -135,16 +137,16 @@ export async function reportRescatado(
   // ── Resolver al DUENO (registrante) desde la persona. ────────────────────────
   // Contacto dueno de la persona. Sin contacto no hay a quien conectar.
   const ownerContactId = await deps.secureDeleteRepo.getPersonContactId(input.personId);
-  if (ownerContactId === null) return { outcome: "operator_queue" };
+  if (ownerContactId === null) return { outcome: "owner_unreachable" };
 
   // Canal preferente (opt_in) del dueno. Sin canal no se le puede notificar.
   const ownerChannelId = await deps.channelLinkRepo.findChannelIdByContact(ownerContactId);
-  if (ownerChannelId === null) return { outcome: "operator_queue" };
+  if (ownerChannelId === null) return { outcome: "owner_unreachable" };
 
   // Guarda de auto-conexion: si el finder ES el dueno, no hay nada que conectar. No es un
-  // gate de seguridad (a diferencia de menor/fallecida) sino una condicion operativa de
-  // "no se puede auto-conectar" → operator_queue, coherente con dueno no localizable.
-  if (input.searcherContactId === ownerContactId) return { outcome: "operator_queue" };
+  // gate de seguridad (a diferencia de menor/fallecida) sino una condicion operativa:
+  // el propio finder registro a la persona, asi que no hay a quien conectarlo.
+  if (input.searcherContactId === ownerContactId) return { outcome: "self_registered" };
 
   // ── Idempotencia / anti-spam ─────────────────────────────────────────────────
   // Si ya hay una consent_session PENDIENTE entre este finder y este dueno, NO abrimos

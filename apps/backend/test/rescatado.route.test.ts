@@ -268,6 +268,52 @@ describe("POST /rescatado — outcome human_review", () => {
   });
 });
 
+describe("POST /rescatado — outcomes self_registered y owner_unreachable", () => {
+  // FIX (judgment-day, fold LOW): estos dos outcomes solo estaban cubiertos a nivel de
+  // servicio (rescatado.service.test.ts); faltaba la aserción HTTP de que la RUTA los
+  // serializa tal cual (mirroring reunion.test.ts, que ya cubre ambos casos).
+
+  it("200 con outcome='self_registered' cuando el buscador es el mismo dueno que registro a la persona", async () => {
+    const deps = makeFakeDeps(false);
+    // El contacto del buscador resuelve al MISMO contacto que el dueno de la persona.
+    deps.channelLinkRepo.findContactByChannel = async () => SYNTH_OWNER_CONTACT;
+    await buildApp(deps);
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/rescatado",
+      headers: BOT_HEADERS,
+      payload: {
+        personId: SYNTH_PERSON_ID,
+        channel: { plataforma: "telegram", chatId: "tg-100" },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, outcome: "self_registered" });
+  });
+
+  it("200 con outcome='owner_unreachable' cuando el dueno de la persona no tiene contacto resuelto", async () => {
+    const deps = makeFakeDeps(false);
+    // El dueno de la persona no resuelve a ningun contacto (sin via para avisarle).
+    deps.secureDeleteRepo.getPersonContactId = async () => null;
+    await buildApp(deps);
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/rescatado",
+      headers: BOT_HEADERS,
+      payload: {
+        personId: SYNTH_PERSON_ID,
+        channel: { plataforma: "telegram", chatId: "tg-100" },
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ ok: true, outcome: "owner_unreachable" });
+  });
+});
+
 describe("POST /rescatado — outcome declined_previously (cierre del oráculo de correlación)", () => {
   // FIX HIGH: findDeclinedBetween bloquea por PAR DE CANALES, no por registro. Un
   // dueño con varios registros (persona/mascota) resuelve al MISMO ownerChannelId. Si

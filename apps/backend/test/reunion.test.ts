@@ -26,7 +26,8 @@ import { registerReunionRoutes } from "../src/routes/reunion.js";
 //
 // CONTRATO:
 //   - POST /reunion/request : el buscador inicia (Model B, sin telefono). Delega en
-//     services/reunion-connect.ts. Estados: requested | minor | human_review | failed.
+//     services/reunion-connect.ts. Estados: requested | minor | human_review |
+//     self_registered | owner_unreachable | failed.
 //   - POST /reunion/consent : LEGADO Model A (el registrante /conectar|/rechazar de
 //     ANTES de esta conversion). Se mantiene por compatibilidad con filas viejas, pero
 //     el intercambio final YA NO comparte telefono (defensa en profundidad): el
@@ -368,7 +369,7 @@ describe("POST /reunion/request (Model B: sin telefono)", () => {
   it("declined_previously se mapea a 'failed' sin revelar existencia", async () => {
     // Protección del "no": el registrante ya rechazó a este buscador (state='declined').
     // Por privacidad la ruta colapsa 'declined_previously' a 'failed' (igual que
-    // not_found/operator_queue): NO revela que el registro existe ni que hubo un rechazo.
+    // not_found): NO revela que el registro existe ni que hubo un rechazo.
     buildWith({}, {}, { declinedBetween: { consentId: CONSENT_ID } });
     await app.ready();
 
@@ -380,6 +381,46 @@ describe("POST /reunion/request (Model B: sin telefono)", () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ status: "failed" });
+    expect(calls.openConsentSessionArgs).toHaveLength(0);
+    expect(calls.notifications).toHaveLength(0);
+  });
+
+  it("registrante no localizable (sin contacto) -> 200 status:owner_unreachable (distinguible)", async () => {
+    // La copy honesta necesita distinguir "no hay via para avisar al dueno" de un fallo
+    // transitorio. No filtra correlacion: no revela a quien pertenece el registro.
+    buildWith({
+      candidate: { matchId: MATCH_ID, isMinor: false, registrantContactId: null },
+    });
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/request",
+      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "owner_unreachable" });
+    expect(calls.openConsentSessionArgs).toHaveLength(0);
+    expect(calls.notifications).toHaveLength(0);
+  });
+
+  it("buscador == registrante (self-connect) -> 200 status:self_registered (distinguible)", async () => {
+    // El buscador es quien registro a la persona: se lo decimos con honestidad. No filtra
+    // correlacion (ya conoce su propio registro).
+    buildWith({
+      candidate: { matchId: MATCH_ID, isMinor: false, registrantContactId: BUSCADOR_CONTACT },
+    });
+    await app.ready();
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/reunion/request",
+      payload: { channel: BUSCADOR_CHANNEL_ID, personId: PERSON_ID },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ status: "self_registered" });
     expect(calls.openConsentSessionArgs).toHaveLength(0);
     expect(calls.notifications).toHaveLength(0);
   });

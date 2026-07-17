@@ -396,8 +396,9 @@ export const REUNION_REQUEST_FAILED =
  * humana. Honesto: no promete que la conexion se completara sola ni cuando.
  */
 export const REUNION_HUMAN_REVIEW =
-  "Este caso necesita revision de nuestro equipo antes de conectar a las partes. " +
-  "Gracias por tu paciencia y por confiar en SomosVenezuela.";
+  "Gracias por avisar. Este caso no se puede resolver de forma automatica por aqui. " +
+  "Si es urgente, acude a las autoridades o a los servicios de emergencia de tu zona. " +
+  "Gracias por confiar en SomosVenezuela.";
 
 // ── Busqueda de mascotas ─────────────────────────────────────────────────────
 
@@ -728,13 +729,28 @@ export const FOUND_QUEUED =
   "Si aceptan, les pondremos en contacto.";
 
 export const FOUND_HUMAN_REVIEW =
-  "El caso requiere revision de nuestro equipo. Nos pondremos en contacto pronto. Gracias.";
+  "Gracias por avisar. Este caso no se puede resolver de forma automatica por aqui. " +
+  "Si es urgente, acude a las autoridades o a los servicios de emergencia de tu zona. " +
+  "Gracias por confiar en SomosVenezuela.";
 
 export const FOUND_CONSENT_PENDING =
   "Ya hay una solicitud de reencuentro en curso para esa persona. Espera la respuesta.";
 
-export const FOUND_OPERATOR_QUEUE =
-  "El caso fue derivado a nuestro equipo. Nos pondremos en contacto pronto.";
+/**
+ * El finder ES quien registro a la persona: no hay a quien conectar. Copy honesta que le
+ * recuerda que puede marcarla como encontrada desde el menu si ya esta a salvo.
+ */
+export const FOUND_SELF_REGISTERED =
+  "Parece que a esta persona la registraste tu. Si ya esta a salvo, puedes marcarla como " +
+  "encontrada desde el menu.";
+
+/**
+ * No hay una via para avisar a quien registro a la persona (sin contacto o sin canal). Copy
+ * honesta: no prometemos una conexion que hoy no podemos hacer, sin culpar a nadie.
+ */
+export const FOUND_OWNER_UNREACHABLE =
+  "Gracias por avisar. No pudimos contactar a quien registro a esta persona: no tenemos " +
+  "una via para avisarle. Sentimos no poder conectarlos por ahora.";
 
 export const FOUND_FAILED =
   "No pudimos procesar el reporte ahora mismo. Es posible que el sistema recien este " +
@@ -758,8 +774,10 @@ export function reportRescatadoMessage(status: ReportRescatadoResult["status"]):
       return FOUND_HUMAN_REVIEW;
     case "consent_pending":
       return FOUND_CONSENT_PENDING;
-    case "operator_queue":
-      return FOUND_OPERATOR_QUEUE;
+    case "self_registered":
+      return FOUND_SELF_REGISTERED;
+    case "owner_unreachable":
+      return FOUND_OWNER_UNREACHABLE;
     case "failed":
       return FOUND_FAILED;
     case "unavailable":

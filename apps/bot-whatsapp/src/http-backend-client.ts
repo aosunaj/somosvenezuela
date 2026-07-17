@@ -81,7 +81,14 @@ const myPetsResponseSchema = z.object({
 
 /** Respuesta de POST /reunion/request: el estado de la solicitud (sin contacto). */
 const reunionRequestResponseSchema = z.object({
-  status: z.enum(["requested", "minor", "human_review", "failed"]),
+  status: z.enum([
+    "requested",
+    "minor",
+    "human_review",
+    "self_registered",
+    "owner_unreachable",
+    "failed",
+  ]),
 });
 
 /** Respuesta de POST /reunion/consent: el estado del consentimiento (sin contacto). */

@@ -291,40 +291,40 @@ describe("reportRescatado — gates obligatorios (human_review, sin consent)", (
   });
 });
 
-// ── Dueno no localizable → operator_queue ────────────────────────────────────
+// ── Dueno no localizable → owner_unreachable ─────────────────────────────────
 
-describe("reportRescatado — dueno no localizable (operator_queue, sin consent)", () => {
-  it("la persona no tiene contacto dueno (getPersonContactId null) → operator_queue", async () => {
+describe("reportRescatado — dueno no localizable (owner_unreachable, sin consent)", () => {
+  it("la persona no tiene contacto dueno (getPersonContactId null) → owner_unreachable", async () => {
     const deps = makeDeps({ ownerContactId: null });
 
     const result = await reportRescatado(deps, makeInput());
 
-    expect(result.outcome).toBe("operator_queue");
+    expect(result.outcome).toBe("owner_unreachable");
     expect(deps.matchRepo.create).not.toHaveBeenCalled();
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
 
-  it("el dueno no tiene canal opt_in (findChannelIdByContact null) → operator_queue", async () => {
+  it("el dueno no tiene canal opt_in (findChannelIdByContact null) → owner_unreachable", async () => {
     const deps = makeDeps({ ownerChannelId: null });
 
     const result = await reportRescatado(deps, makeInput());
 
-    expect(result.outcome).toBe("operator_queue");
+    expect(result.outcome).toBe("owner_unreachable");
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
   });
 });
 
-// ── Auto-conexion consigo mismo → operator_queue ─────────────────────────────
+// ── Auto-conexion consigo mismo → self_registered ────────────────────────────
 
 describe("reportRescatado — self-connect (finder == dueno)", () => {
-  it("si el buscador es el mismo dueno de la persona → operator_queue; NO crea match ni consent", async () => {
+  it("si el buscador es el mismo dueno de la persona → self_registered; NO crea match ni consent", async () => {
     // El contacto resuelto del dueno coincide con el contacto del buscador.
     const deps = makeDeps({ ownerContactId: FINDER_CONTACT_ID });
 
     const result = await reportRescatado(deps, makeInput({ searcherContactId: FINDER_CONTACT_ID }));
 
-    expect(result.outcome).toBe("operator_queue");
+    expect(result.outcome).toBe("self_registered");
     expect(deps.matchRepo.create).not.toHaveBeenCalled();
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();

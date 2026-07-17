@@ -76,12 +76,13 @@ const MENSAJE_RECHAZO_BUSCADOR =
 
 /**
  * Aviso SEGURO de doble «si» (legado Model A). YA NO lleva telefono (guardrail #1):
- * a diferencia del Model B (que abre un relay real), este camino legado no tiene un
- * puente de mensajes que reemplace el intercambio directo, asi que avisamos que el
- * equipo coordinara el contacto de forma segura — sin prometer una entrega automatica.
+ * a diferencia del Model B (que abre un relay real), este camino legado no abre ningun
+ * puente de mensajes que reemplace el intercambio directo. Copy HONESTA: avisa que por
+ * ahora no se puede completar el contacto de forma automatica en este caso — sin inventar
+ * un equipo humano ni prometer una entrega que no va a ocurrir.
  */
 const MENSAJE_INTERCAMBIO_SEGURO =
-  "Ambas partes aceptaron conectarse. Nuestro equipo coordinara el contacto de forma segura.";
+  "Ambas partes aceptaron conectarse. Por ahora no podemos completar el contacto de forma automatica en este caso. Gracias por confiar en SomosVenezuela.";
 
 // ── Esquemas de entrada (zod): prueba de propiedad del canal ─────────────────
 
@@ -111,16 +112,28 @@ const consentBodySchema = z
 /**
  * Respuesta de /reunion/request, alineada con el `request_reunion` de la maquina del
  * bot: el bot la traduce a un mensaje calido. NO expone contacto.
- *   - 'requested'     : se abrio (o ya habia) una consent_session; se espera el
- *                       /aceptar del registrante.
- *   - 'minor'         : la persona es menor (gate historico del reencuentro).
- *   - 'human_review'  : el estado de la persona (fallecida, caso ya resuelto, o
- *                       desconocido) impide la auto-conexion (guardrail #3).
- *   - 'failed'        : no se pudo iniciar (no encontrada, o registrante no
- *                       localizable). Generico, sin revelar nada.
+ *   - 'requested'        : se abrio (o ya habia) una consent_session; se espera el
+ *                          /aceptar del registrante.
+ *   - 'minor'            : la persona es menor (gate historico del reencuentro).
+ *   - 'human_review'     : el estado de la persona (fallecida, caso ya resuelto, o
+ *                          desconocido) impide la auto-conexion (guardrail #3).
+ *   - 'self_registered'  : el buscador es el mismo que registro a la persona (nada que
+ *                          conectar). Distinguible: no filtra correlacion (ya conoce su
+ *                          propio registro) y merece un mensaje honesto propio.
+ *   - 'owner_unreachable': no hay una via para avisar a quien registro a la persona.
+ *                          Distinguible: merece un mensaje honesto propio.
+ *   - 'failed'           : no se pudo iniciar (no encontrada, o rechazo previo). Generico,
+ *                          sin revelar si el registro existe ni si hubo un "no" (guardrail #1).
  */
 const requestResponseSchema = z.object({
-  status: z.enum(["requested", "minor", "human_review", "failed"]),
+  status: z.enum([
+    "requested",
+    "minor",
+    "human_review",
+    "self_registered",
+    "owner_unreachable",
+    "failed",
+  ]),
 });
 
 /** Respuesta de /reunion/consent: el resultado del consentimiento, sin PII. */
@@ -180,14 +193,28 @@ export function registerReunionRoutes(app: FastifyInstance, deps: ReunionDeps): 
       if (result.outcome === "human_review") {
         return reply.code(200).send({ status: "human_review" });
       }
+      if (result.outcome === "self_registered") {
+        // El buscador es el mismo que registro a la persona: se lo decimos con honestidad.
+        // No filtra correlacion (ya conoce su propio registro).
+        return reply.code(200).send({ status: "self_registered" });
+      }
+      if (result.outcome === "owner_unreachable") {
+        // No hay via para avisar a quien la registro: mensaje honesto propio. No abre un
+        // oraculo de correlacion/existencia: el buscador ya vio a la persona en sus
+        // resultados de busqueda (para llegar aqui hace falta un match correlacionado
+        // previo), 'declined_previously' se sigue colapsando en 'failed' mas abajo (un
+        // registrante debe ser localizable para siquiera llegar al chequeo de rechazo,
+        // asi que un "no" sigue siendo indistinguible de "no encontrada"), y el mensaje
+        // no revela identidad alguna.
+        return reply.code(200).send({ status: "owner_unreachable" });
+      }
       if (
         result.outcome === "not_found" ||
-        result.outcome === "operator_queue" ||
         result.outcome === "declined_previously"
       ) {
-        // Generico 'failed': no revelamos si el registro existe, si ya esta gestionado, si
-        // hubo un rechazo previo, o por que no se pudo conectar (guardrail #1: el buscador
-        // NO debe poder inferir la existencia del registro por un status distinto).
+        // Generico 'failed': no revelamos si el registro existe, si ya esta gestionado, o
+        // si hubo un rechazo previo (guardrail #1: el buscador NO debe poder inferir la
+        // existencia del registro ni un "no" firme por un status distinto).
         return reply.code(200).send({ status: "failed" });
       }
 

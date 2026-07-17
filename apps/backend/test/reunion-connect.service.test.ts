@@ -226,30 +226,30 @@ describe("connectReunion — sin match correlacionado", () => {
   });
 });
 
-// ── Registrante no localizable / self-connect -> operator_queue ──────────────
+// ── Registrante no localizable -> owner_unreachable / self-connect -> self_registered ──
 
-describe("connectReunion — registrante no localizable (operator_queue)", () => {
-  it("registrantContactId null (persona sin contacto) -> operator_queue", async () => {
+describe("connectReunion — registrante no localizable (owner_unreachable)", () => {
+  it("registrantContactId null (persona sin contacto) -> owner_unreachable", async () => {
     const deps = makeDeps({
       candidate: { matchId: MATCH_ID, isMinor: false, registrantContactId: null },
     });
 
     const result = await connectReunion(deps, makeInput());
 
-    expect(result.outcome).toBe("operator_queue");
+    expect(result.outcome).toBe("owner_unreachable");
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
   });
 
-  it("registrante sin canal opt_in (findChannelIdByContact null) -> operator_queue", async () => {
+  it("registrante sin canal opt_in (findChannelIdByContact null) -> owner_unreachable", async () => {
     const deps = makeDeps({ registrantChannelId: null });
 
     const result = await connectReunion(deps, makeInput());
 
-    expect(result.outcome).toBe("operator_queue");
+    expect(result.outcome).toBe("owner_unreachable");
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
   });
 
-  it("buscador == registrante (self-connect) -> operator_queue; no abre consent", async () => {
+  it("buscador == registrante (self-connect) -> self_registered; no abre consent", async () => {
     const deps = makeDeps({
       candidate: {
         matchId: MATCH_ID,
@@ -264,7 +264,7 @@ describe("connectReunion — registrante no localizable (operator_queue)", () =>
       makeInput({ buscadorContactId: BUSCADOR_CONTACT_ID }),
     );
 
-    expect(result.outcome).toBe("operator_queue");
+    expect(result.outcome).toBe("self_registered");
     expect(deps.consentRepo.openConsentSession).not.toHaveBeenCalled();
     expect(deps.notificationRepo.create).not.toHaveBeenCalled();
   });
