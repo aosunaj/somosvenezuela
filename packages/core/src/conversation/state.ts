@@ -308,8 +308,15 @@ export interface SearchDraft {
   readonly zona?: string | null;
   readonly descripcion?: string | null;
   /**
-   * Si la persona buscada es menor de edad. Se recoge en el paso 'menor'
-   * mediante pregunta EXPLÍCITA (R2-4a). Nunca tiene default silencioso.
+   * Si la persona buscada es menor de edad (R2-4a).
+   *
+   * Se DERIVA de la edad declarada cuando se conoce (edad < 18 => true, si no
+   * false): si el usuario ya dio la edad no se le vuelve a preguntar lo mismo. Solo
+   * cuando la edad se OMITIÓ se recoge con la pregunta EXPLÍCITA del paso 'menor'.
+   *
+   * Es una SEÑAL del buscador (la edad se pide "aproximadamente"), NO el gate de
+   * protección de menores: los gates reales (guardrail #2) usan el registro propio
+   * de la persona registrada (isMinorById), no esta declaración.
    */
   readonly es_menor?: boolean | null;
 }

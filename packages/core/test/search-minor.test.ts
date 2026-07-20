@@ -5,10 +5,11 @@ import type { ConversationState, StepResult } from "../src/conversation/state.js
 // Tests para el paso de la pregunta "¿es menor?" en la creación de búsqueda.
 // Datos SINTETICOS sin PII real.
 //
-// Regla (R2-4a / design): El flujo de búsqueda DEBE preguntar explícitamente
-// "¿La persona que buscás es menor de edad?" tras la descripción (o cuando sea
-// el último paso de recolección). es_menor viene de la respuesta EXPLÍCITA,
-// nunca de un default silencioso.
+// Regla (R2-4a / design): es_menor se DERIVA de la edad declarada cuando se conoce
+// (edad < 18 => menor); si el usuario ya dio la edad no se le vuelve a preguntar.
+// El flujo solo pregunta explícitamente "¿La persona que buscás es menor de edad?"
+// cuando la edad se OMITIÓ. (Los casos de este archivo usan edad null, así que
+// siempre preguntan.)
 //
 // CRÍTICO: Solo buscamos el comportamiento del reducer puro (estado, replies, effect).
 // El adaptador (backend POST /searches) es quien setea es_menor server-side

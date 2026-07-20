@@ -979,7 +979,9 @@ async function executeEffect(
       try {
         // Pasamos el canal para vincular al buscador (lo notificaremos si hay match).
         // `zona` y `descripcion` son los campos estructurados que el matcher pondera.
-        // `es_menor` es la respuesta EXPLICITA del usuario al paso 'menor' (R2-4a).
+        // `es_menor` se deriva de la edad declarada (edad < 18 => menor) o, si la
+        // edad se omitio, de la respuesta explicita al paso 'menor' (R2-4a). Es una
+        // señal del buscador, no el gate de menores (ese usa el registro propio).
         const results = await backend.searchPersons(
           effect.query,
           effect.zona,

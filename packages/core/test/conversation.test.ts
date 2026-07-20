@@ -747,16 +747,97 @@ describe("flujo buscar guiado", () => {
       text(BUTTON.buscar),
       text("Luis"),
       text(BUTTON.omitir), // apellidos
-      text("40"), // edad valida
+      text("40"), // edad valida => menor se DERIVA (adulto), sin re-preguntar
       text(BUTTON.omitir), // zona
-      text(BUTTON.omitir), // senas
-      text("no"), // menor (paso explícito R2-4a)
+      text(BUTTON.omitir), // senas => con la edad ya conocida, dispara la busqueda
     ]);
     const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
     expect(effect.query).toBe("Luis");
     // La edad recolectada no se serializa en el efecto (sin romper: futuro uso).
     expect(serializeAll(res)).not.toContain("edad");
     expect(serializeAll(res)).not.toContain("40");
+  });
+
+  // ── Pregunta de menor: se DERIVA de la edad; solo se pregunta si la edad se omitió ──
+  // Si el usuario ya dio la edad, no se le vuelve a preguntar lo mismo: se deriva
+  // es_menor (edad < 18 => menor, si no adulto). Es una señal del buscador, NO el
+  // gate de menores (ese usa el registro propio de la persona registrada, backend).
+
+  it("edad < 18: salta la pregunta y marca menor automaticamente", () => {
+    const res = run(initialState, [
+      text(BUTTON.buscar),
+      text("Pedro"),
+      text(BUTTON.omitir), // apellidos
+      text("10"), // edad => menor (< 18)
+      text(BUTTON.omitir), // zona
+      text(BUTTON.omitir), // senas
+    ]);
+    expect((res.state as Extract<ConversationState, { flow: "search" }>).step).toBe(
+      "searching",
+    );
+    const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
+    expect(effect.es_menor).toBe(true);
+  });
+
+  it("edad 17 (limite menor): salta la pregunta y marca menor", () => {
+    const res = run(initialState, [
+      text(BUTTON.buscar),
+      text("Ines"),
+      text(BUTTON.omitir),
+      text("17"),
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+    ]);
+    const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
+    expect(effect.es_menor).toBe(true);
+  });
+
+  it("edad >= 18: salta la pregunta y marca adulto (ya dio la edad)", () => {
+    const res = run(initialState, [
+      text(BUTTON.buscar),
+      text("Ana"),
+      text(BUTTON.omitir),
+      text("30"), // adulto declarado
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+    ]);
+    expect((res.state as Extract<ConversationState, { flow: "search" }>).step).toBe(
+      "searching",
+    );
+    const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
+    expect(effect.es_menor).toBe(false);
+  });
+
+  it("edad exactamente 18 (limite adulto): salta y marca adulto", () => {
+    const res = run(initialState, [
+      text(BUTTON.buscar),
+      text("Bruno"),
+      text(BUTTON.omitir),
+      text("18"), // limite de la regla esMenor: 18 es adulto
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+    ]);
+    expect((res.state as Extract<ConversationState, { flow: "search" }>).step).toBe(
+      "searching",
+    );
+    const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
+    expect(effect.es_menor).toBe(false);
+  });
+
+  it("edad OMITIDA: sigue preguntando si es menor (paso explicito R2-4a)", () => {
+    const res = run(initialState, [
+      text(BUTTON.buscar),
+      text("Sofia"),
+      text(BUTTON.omitir), // apellidos
+      text(BUTTON.omitir), // edad => desconocida
+      text(BUTTON.omitir), // zona
+      text(BUTTON.omitir), // senas
+    ]);
+    // Sin edad no podemos afirmar adultez: se mantiene la pregunta explicita y
+    // NO se dispara la busqueda todavia.
+    expect((res.state as Extract<ConversationState, { flow: "search" }>).step).toBe("menor");
+    expect(res.effect).toBeUndefined();
+    expect(joinReplies(res)).toContain("menor de edad");
   });
 
   it("buscar con un solo dato (resto omitido) tambien dispara la busqueda", () => {
@@ -1466,6 +1547,41 @@ describe("flujo rescatado — rama ENCONTRADOR (intent 'found')", () => {
       result: { type: "search_persons", results: [synthPublicPerson({ score: 0.9 })] },
     });
   }
+
+  it("con edad < 18 salta la pregunta de menor y marca menor (misma regla que reencuentro)", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const asFinder = step(started.state, text("Yo lo encontré"));
+    const res = run(asFinder.state, [
+      text("Pedro"), // nombre
+      text(BUTTON.omitir), // apellidos
+      text("12"), // edad => menor
+      text(BUTTON.omitir), // zona
+      text(BUTTON.omitir), // senas
+    ]);
+    // La regla es COMPARTIDA por ambos intents: sin paso 'menor', dispara la busqueda.
+    const state = res.state as Extract<ConversationState, { flow: "search" }>;
+    expect(state.step).toBe("searching");
+    expect(state.intent).toBe("found"); // el intent se propaga intacto
+    const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
+    expect(effect.es_menor).toBe(true);
+  });
+
+  it("con edad >= 18 tambien salta y marca adulto en 'lo encontre'", () => {
+    const started = step(initialState, text(BUTTON.rescatado));
+    const asFinder = step(started.state, text("Yo lo encontré"));
+    const res = run(asFinder.state, [
+      text("Ana"),
+      text(BUTTON.omitir),
+      text("30"),
+      text(BUTTON.omitir),
+      text(BUTTON.omitir),
+    ]);
+    const state = res.state as Extract<ConversationState, { flow: "search" }>;
+    expect(state.step).toBe("searching");
+    expect(state.intent).toBe("found");
+    const effect = res.effect as Extract<Effect, { type: "search_persons" }>;
+    expect(effect.es_menor).toBe(false);
+  });
 
   it("resultados -> 'choosing' con prompt propio (no el de reencuentro), reteniendo id+nombre", () => {
     const choosing = untilFoundChoosing("Maria");
