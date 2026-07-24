@@ -612,9 +612,15 @@ export const MARK_FOUND_FAILED =
 
 // ── Búsqueda — pregunta de menor (R2-4a) ────────────────────────────────────
 //
-// CRÍTICO (guardrail #2 / R2-4): la búsqueda DEBE preguntar si la persona es
-// menor de forma EXPLÍCITA. `es_menor` nunca tiene default silencioso en la
-// recolección conversacional; el backend lo confirma server-side al crear la
+// `es_menor` se DERIVA de la edad declarada cuando se conoce (edad < 18 => menor):
+// si el usuario ya dio la edad, no se le vuelve a preguntar lo mismo. La pregunta
+// EXPLÍCITA de abajo solo aparece cuando la edad se OMITIÓ (no hay dato del que
+// derivar).
+//
+// Esta señal NO es el gate de protección de menores (guardrail #2): la edad se pide
+// "aproximadamente" y es la declaración del buscador. Los gates reales usan el
+// registro propio de la persona registrada (isMinorById en services/rescatado.ts y
+// reunion-connect.ts). El backend además lo confirma server-side al crear la
 // búsqueda (judgment-r3 item 5).
 
 export const SEARCH_ASK_MENOR =

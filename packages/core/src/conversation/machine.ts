@@ -1,6 +1,7 @@
 import { edadSchema, personCreateSchema, petCreateSchema } from "../schemas.js";
 import type { OwnedPerson, OwnedPet, PersonCreate, PetCreate } from "../schemas.js";
 import { DEFAULT_FUENTE } from "../enums.js";
+import { esMenor } from "../rules.js";
 import * as M from "./messages.js";
 import {
   initialState,
@@ -981,8 +982,29 @@ function searchSetDescripcion(
       [reply(M.SEARCH_EMPTY), reply(M.SEARCH_ASK_NOMBRE, M.skipButtons())],
     );
   }
-  // Avanza al paso de la pregunta de menor (R2-4a) antes de buscar.
-  // No se emite el efecto aun: primero recogemos es_menor de forma explícita.
+  // Si la edad ya se recogio, NO se vuelve a preguntar si es menor: la edad ya lo
+  // dice. Se DERIVA es_menor de la edad declarada (regla de dominio esMenor, umbral
+  // 18) y se busca directo. Decision de producto: no re-preguntar un dato que el
+  // usuario ya dio.
+  //
+  // Nota de seguridad: la edad se pide "aproximadamente", asi que este es_menor es
+  // una SEÑAL del buscador, no la verdad — y NO es el gate de proteccion de menores.
+  // Los gates reales (guardrail #2) usan el registro PROPIO de la persona registrada
+  // (isMinorById en services/rescatado.ts y reunion-connect.ts), no la declaracion
+  // del buscador; ese gate queda intacto pase lo que pase con esta señal. Solo cuando
+  // la edad se OMITIO (null) se pregunta de forma explicita: no hay dato del que derivar.
+  if (full.edad != null) {
+    const derivado: SearchDraft = {
+      ...full,
+      es_menor: esMenor({ edad: full.edad, tieneRefuerzoMinors: false }),
+    };
+    return result(
+      searchStepState("searching", derivado, intent),
+      [],
+      buildSearchEffect(derivado),
+    );
+  }
+  // Edad omitida: sin dato del que derivar, se recoge es_menor de forma explícita.
   return result(
     searchStepState("menor", full, intent),
     [reply(M.SEARCH_ASK_MENOR, M.menorButtons())],
@@ -1108,8 +1130,10 @@ function buildSearchEffect(draft: SearchDraft): Effect {
   if (draft.descripcion != null && draft.descripcion !== "") {
     effect.descripcion = draft.descripcion;
   }
-  // Propaga es_menor SOLO si fue explícitamente recogido (R2-4a).
-  // El backend lo confirma server-side de forma conservadora (judgment-r3 item 5).
+  // Propaga es_menor si quedó fijado (R2-4a): DERIVADO de la edad declarada cuando
+  // se conoce, o de la respuesta EXPLÍCITA del paso 'menor' cuando la edad se omitió.
+  // Es una señal del buscador, no el gate de menores (ese usa el registro propio de
+  // la persona). El backend lo confirma server-side de forma conservadora (judgment-r3 item 5).
   if (draft.es_menor != null) effect.es_menor = draft.es_menor;
   return effect;
 }
